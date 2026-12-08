@@ -1,6 +1,6 @@
 {
   "name": "better-world-redis",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Redis World for the Workflow SDK v5: spec 10 runs, in-band fence, rate limits, durable queue and streams",
   "type": "module",
   "main": "dist/index.js",
