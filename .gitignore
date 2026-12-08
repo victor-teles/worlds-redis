@@ -1,0 +1,8 @@
+node_modules
+dist
+.e2e
+*.tgz
+coverage
+.DS_Store
+.vitest
+.bench

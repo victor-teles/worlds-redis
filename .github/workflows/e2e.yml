@@ -1,0 +1,199 @@
+name: E2E (upstream suite)
+
+# Runs the Workflow SDK's own end-to-end suite, at the upstream commit pinned
+# in scripts/e2e-upstream.mjs, against this World. Each leg calls the same
+# script a developer runs locally (`pnpm e2e -- --app <app> --vm <vm> --lane
+# <lane>`). Modelled on upstream's `e2e-local-postgres` job.
+#
+# Legs: pull requests and pushes run the `prod` lane over the whole upstream
+# app matrix x node/quickjs, plus the spec9, spec8 and dev lanes on
+# nextjs-turbopack. The nightly schedule (and a manual run with the default
+# inputs) runs every lane over every app and VM.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      lanes:
+        description: "Comma-separated lanes (prod,spec9,spec8,dev); empty = all"
+        required: false
+        default: ""
+      apps:
+        description: "Comma-separated workbench apps; empty = all"
+        required: false
+        default: ""
+      vms:
+        description: "Comma-separated VMs (node,quickjs); empty = both"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TURBO_TELEMETRY_DISABLED: "1"
+  NEXT_TELEMETRY_DISABLED: "1"
+
+jobs:
+  upstream:
+    name: Build upstream packages and the leg matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      legs: ${{ steps.legs.outputs.legs }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup pnpm and Node.js
+        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        with:
+          install: true
+          require-lockfile: true
+          runtime: node@24
+          cache: true
+
+      - name: Pinned upstream commit
+        id: pin
+        run: |
+          sha=$(sed -n "s/^const UPSTREAM_SHA = '\([0-9a-f]\{40\}\)';$/\1/p" scripts/e2e-upstream.mjs)
+          test -n "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Clone and install upstream
+        run: node scripts/e2e-upstream.mjs --prepare --upstream-prebuilt
+
+      - name: Restore upstream package builds
+        id: build-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # Keep aligned with upstream's e2e-package-build artifact list.
+          path: |
+            .e2e/upstream/packages/*/dist
+            .e2e/upstream/packages/*/.well-known
+            .e2e/upstream/packages/*/src/version.ts
+            .e2e/upstream/packages/core/src/runtime/quickjs-assets.generated.ts
+            .e2e/upstream/packages/swc-plugin-workflow/swc_plugin_workflow.wasm
+            .e2e/upstream/packages/swc-plugin-workflow/swc_plugin_workflow_swc116.wasm
+            .e2e/upstream/packages/swc-plugin-workflow/build-hash.json
+          key: upstream-packages-${{ steps.pin.outputs.sha }}-${{ runner.os }}-node24
+
+      - name: Build upstream packages
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        working-directory: .e2e/upstream
+        run: pnpm turbo run build --filter='!./workbench/*' --ui=stream
+        env:
+          WORKFLOW_PUBLIC_MANIFEST: "1"
+
+      - name: Upload upstream package builds
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upstream-packages
+          # upload-artifact strips the common .e2e/upstream/packages root;
+          # the legs restore into that directory.
+          path: |
+            .e2e/upstream/packages/*/dist
+            .e2e/upstream/packages/*/.well-known
+            .e2e/upstream/packages/*/src/version.ts
+            .e2e/upstream/packages/core/src/runtime/quickjs-assets.generated.ts
+            .e2e/upstream/packages/swc-plugin-workflow/swc_plugin_workflow.wasm
+            .e2e/upstream/packages/swc-plugin-workflow/swc_plugin_workflow_swc116.wasm
+            .e2e/upstream/packages/swc-plugin-workflow/build-hash.json
+          include-hidden-files: true
+          retention-days: 1
+
+      - name: Leg matrix
+        id: legs
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_LANES: ${{ inputs.lanes }}
+          INPUT_APPS: ${{ inputs.apps }}
+          INPUT_VMS: ${{ inputs.vms }}
+        run: |
+          node .e2e/upstream/scripts/create-test-matrix.mjs > upstream-matrix.json
+          node --input-type=module <<'EOF' >> "$GITHUB_OUTPUT"
+          import fs from 'node:fs';
+          const { app } = JSON.parse(fs.readFileSync('upstream-matrix.json', 'utf8'));
+          // Canary legs swap Next.js for a canary build and snapshot legs need
+          // upstream-only switches; both are upstream's own concerns.
+          const pairs = app
+            .filter((a) => !a.canary && !a.snapshotThreshold)
+            .map((a) => ({ app: a.name, vm: a.vm }));
+          const list = (value) =>
+            (value ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+          const full = process.env.EVENT === 'schedule' || process.env.EVENT === 'workflow_dispatch';
+          const lanesWanted = list(process.env.INPUT_LANES);
+          const appsWanted = list(process.env.INPUT_APPS);
+          const vmsWanted = list(process.env.INPUT_VMS);
+          const legs = [];
+          for (const { app: name, vm } of pairs) {
+            for (const lane of ['prod', 'spec9', 'spec8', 'dev']) {
+              const wanted = full
+                ? (lanesWanted.length === 0 || lanesWanted.includes(lane)) &&
+                  (appsWanted.length === 0 || appsWanted.includes(name)) &&
+                  (vmsWanted.length === 0 || vmsWanted.includes(vm))
+                : lane === 'prod' || (name === 'nextjs-turbopack' && vm === 'node');
+              if (wanted) legs.push({ app: name, vm, lane });
+            }
+          }
+          if (legs.length === 0) throw new Error('No e2e legs selected');
+          console.log(`legs=${JSON.stringify(legs)}`);
+          EOF
+
+  e2e:
+    name: ${{ matrix.leg.lane }} / ${{ matrix.leg.app }} / ${{ matrix.leg.vm }}
+    needs: upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ${{ fromJson(needs.upstream.outputs.legs) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup pnpm and Node.js
+        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        with:
+          install: true
+          require-lockfile: true
+          runtime: node@24
+          cache: true
+
+      - name: Clone and install upstream
+        run: node scripts/e2e-upstream.mjs --prepare --upstream-prebuilt
+
+      - name: Download upstream package builds
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: upstream-packages
+          path: .e2e/upstream/packages
+
+      - name: Run the suite
+        # The script builds and packs this World, starts a disposable Redis
+        # container, builds and starts the app, runs the lane, and always
+        # stops the app and Redis. CI=true makes it resolve the workbench's
+        # symlinks as upstream CI does (and restore them afterwards).
+        run: >-
+          pnpm e2e --
+          --app '${{ matrix.leg.app }}'
+          --vm '${{ matrix.leg.vm }}'
+          --lane '${{ matrix.leg.lane }}'
+
+      - name: Upload logs and reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-${{ matrix.leg.lane }}-${{ matrix.leg.app }}-${{ matrix.leg.vm }}
+          path: .e2e/logs/
+          retention-days: 7
+          if-no-files-found: ignore

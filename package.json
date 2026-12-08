@@ -1,0 +1,59 @@
+{
+  "name": "better-world-redis",
+  "version": "0.1.0",
+  "description": "Redis World for the Workflow SDK v5: spec 10 runs, in-band fence, rate limits, durable queue and streams",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.test.*",
+    "!dist/**/*.d.ts.map"
+  ],
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "keywords": [
+    "workflow",
+    "workflow-sdk",
+    "world",
+    "redis"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "vitest run",
+    "bench": "pnpm build && vitest run -c vitest.bench.config.ts",
+    "e2e": "node scripts/e2e-upstream.mjs"
+  },
+  "dependencies": {
+    "@workflow/errors": "^5.2.2",
+    "@workflow/utils": "^5.2.0",
+    "@workflow/world": "^5.4.2",
+    "cbor-x": "1.6.9",
+    "ioredis": "^6.1.1",
+    "ulid": "~3.0.2",
+    "zod": "~4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.4.4",
+    "@opentelemetry/api": "1.9.1",
+    "@testcontainers/redis": "^12.2.2",
+    "@types/node": "22.19.21",
+    "@workflow/world-testing": "5.1.9",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.0",
+    "workflow": "5.9.0"
+  },
+  "packageManager": "pnpm@11.28.11"
+}
