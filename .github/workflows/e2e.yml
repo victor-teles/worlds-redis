@@ -183,6 +183,10 @@ jobs:
         # container, builds and starts the app, runs the lane, and always
         # stops the app and Redis. CI=true makes it resolve the workbench's
         # symlinks as upstream CI does (and restore them afterwards).
+        env:
+          # Bundling the nuxt workbench's Nitro server runs past Node's
+          # default ~2 GB heap and aborts with exit code 134.
+          NODE_OPTIONS: --max-old-space-size=4096
         run: >-
           pnpm e2e --
           --app '${{ matrix.leg.app }}'
