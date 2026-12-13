@@ -4,6 +4,7 @@ import {
   encodeSnapshotEnvelope,
 } from '@workflow/world';
 import type { WorldContext } from '../context.js';
+import { writeOnce } from '../redis.js';
 
 /**
  * QuickJS VM snapshots: one envelope per run (metadata and bytes in one
@@ -17,9 +18,12 @@ export function createSnapshotsStorage(
   return {
     async save(runId: string, data: Uint8Array, metadata: SnapshotMetadata) {
       const envelope = encodeSnapshotEnvelope(metadata, data);
-      await redis.set(
-        keys.snapshot(runId),
-        Buffer.from(envelope.buffer, envelope.byteOffset, envelope.byteLength)
+      await writeOnce(
+        'snapshots.save',
+        redis.set(
+          keys.snapshot(runId),
+          Buffer.from(envelope.buffer, envelope.byteOffset, envelope.byteLength)
+        )
       );
     },
     async load(runId: string) {
@@ -31,7 +35,7 @@ export function createSnapshotsStorage(
       return { metadata: decoded.metadata, data: new Uint8Array(decoded.data) };
     },
     async delete(runId: string) {
-      await redis.del(keys.snapshot(runId));
+      await writeOnce('snapshots.delete', redis.del(keys.snapshot(runId)));
     },
   };
 }

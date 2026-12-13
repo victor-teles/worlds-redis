@@ -11,6 +11,8 @@
  */
 export interface Keys {
   readonly prefix: string;
+  /** Expiring result of one physical enqueue or stream append. */
+  receipt(operationId: string): string;
 
   // Event log and run entity
   /** hash: run fields, counters `seq` / `seqInBand`, CBOR blobs. */
@@ -93,6 +95,7 @@ export function createKeys(prefix: string): Keys {
   const perRun = (runId: string) => `${prefix}:{${runId}}`;
   return {
     prefix,
+    receipt: (id) => `${prefix}:receipt:${id}`,
     run: (runId) => `${perRun(runId)}:run`,
     events: (runId) => `${perRun(runId)}:ev`,
     eventData: (runId) => `${perRun(runId)}:evd`,

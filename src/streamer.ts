@@ -30,7 +30,8 @@ import type {
 } from '@workflow/world';
 import type { WorldContext } from './context.js';
 import { STREAM_APPEND, STREAM_READ } from './lua/streams.js';
-import { evalScript, evalScriptBuffer, unwrapReply } from './redis.js';
+import { writeWithReceipt } from './operations.js';
+import { evalScriptBuffer, unwrapReply } from './redis.js';
 
 export type RedisStreamer = Streamer & { close(): Promise<void> };
 
@@ -112,7 +113,10 @@ interface StreamState {
 }
 
 function toBytes(chunk: string | Uint8Array): Uint8Array {
-  return typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk;
+  // A queued batch must keep identical bytes across reconnects.
+  return typeof chunk === 'string'
+    ? new TextEncoder().encode(chunk)
+    : new Uint8Array(chunk);
 }
 
 /** A plain `Uint8Array` copy: the runtime must never see a `Buffer`. */
@@ -249,13 +253,13 @@ export function createStreamer(ctx: WorldContext): RedisStreamer {
     chunks: Uint8Array[],
     close: boolean
   ): Promise<void> {
-    const reply = await evalScript(
-      redis,
-      STREAM_APPEND,
-      [],
-      [prefix, name, runId, close ? '1' : '0', ...chunks]
-    );
-    unwrapReply(STREAM_APPEND, reply);
+    await writeWithReceipt(redis, STREAM_APPEND, [
+      prefix,
+      name,
+      runId,
+      close ? '1' : '0',
+      ...chunks,
+    ]);
   }
 
   async function read(

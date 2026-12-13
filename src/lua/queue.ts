@@ -1,3 +1,4 @@
+import { receiptScript } from '../operations.js';
 import { luaScript } from '../redis.js';
 import { LUA_KEYS } from './keys.js';
 
@@ -149,12 +150,10 @@ end
  * Wake channel payloads: `1` claims now; an epoch-ms due time (a delayed
  * enqueue or requeue) moves consumers' poll timers up to it.
  */
-export const QUEUE_ENQUEUE = luaScript(
+export const QUEUE_ENQUEUE = receiptScript(
   'queue_enqueue',
-  LUA_KEYS,
   QUEUE_COMMON,
   `
-K.init(ARGV[1])
 local id, queue, qprefix, body = ARGV[2], ARGV[3], ARGV[4], ARGV[5]
 local idem, headers, gate = ARGV[6], ARGV[7], ARGV[8]
 local so, coalesce, rerun, resume = ARGV[9], ARGV[10], ARGV[11], ARGV[12]

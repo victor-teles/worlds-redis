@@ -6,6 +6,7 @@ import { createTestRedis } from './helpers.js';
 // Every Keys function, with sample arguments (including separators that a
 // careless Lua port could mangle).
 const SAMPLES: Record<string, string[]> = {
+  receipt: ['op_123'],
   run: ['wrun_A'],
   events: ['wrun_A'],
   eventData: ['wrun_A'],

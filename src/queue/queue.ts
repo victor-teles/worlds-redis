@@ -9,7 +9,7 @@ import {
 import { monotonicFactory } from 'ulid';
 import type { WorldContext } from '../context.js';
 import { QUEUE_ENQUEUE } from '../lua/queue.js';
-import { evalScript, unwrapReply } from '../redis.js';
+import { writeWithReceipt } from '../operations.js';
 import { createQueueAuthKey, encodeBody } from './delivery.js';
 import {
   createQueueHandler,
@@ -106,29 +106,21 @@ export function createQueue(ctx: WorldContext): RedisQueue {
       opts?.delaySeconds && opts.delaySeconds > 0
         ? Math.round(opts.delaySeconds * 1000)
         : 0;
-    const reply = unwrapReply(
-      QUEUE_ENQUEUE,
-      await evalScript(
-        ctx.redis,
-        QUEUE_ENQUEUE,
-        [],
-        [
-          ctx.keys.prefix,
-          `msg_${generateId()}`,
-          queueName,
-          prefix,
-          encodeBody(message),
-          opts?.idempotencyKey ?? '',
-          callerHeaders(opts?.headers),
-          gate,
-          isSingleOrchestratorMessage(message) ? '1' : '0',
-          gate !== '' && isCoalescible(fields) ? '1' : '0',
-          gate !== '' && fields.invoke !== true ? '1' : '0',
-          gate === '' ? '' : wakeResumeOf(fields),
-          delayMs,
-        ]
-      )
-    );
+    const reply = await writeWithReceipt(ctx.redis, QUEUE_ENQUEUE, [
+      ctx.keys.prefix,
+      `msg_${generateId()}`,
+      queueName,
+      prefix,
+      encodeBody(message),
+      opts?.idempotencyKey ?? '',
+      callerHeaders(opts?.headers),
+      gate,
+      isSingleOrchestratorMessage(message) ? '1' : '0',
+      gate !== '' && isCoalescible(fields) ? '1' : '0',
+      gate !== '' && fields.invoke !== true ? '1' : '0',
+      gate === '' ? '' : wakeResumeOf(fields),
+      delayMs,
+    ]);
     // A process without a delivery target defers consuming; it never fails
     // the send for it.
     startConsumers().catch((error) => {

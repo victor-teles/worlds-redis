@@ -1,3 +1,4 @@
+import { receiptScript } from '../operations.js';
 import { luaScript } from '../redis.js';
 import { LUA_KEYS } from './keys.js';
 
@@ -22,11 +23,9 @@ import { LUA_KEYS } from './keys.js';
  * Reply: `{ 'ok', 1 }` when something was written, `{ 'ok', 0 }` when the
  * stream was already closed.
  */
-export const STREAM_APPEND = luaScript(
+export const STREAM_APPEND = receiptScript(
   'stream-append',
-  LUA_KEYS,
   `
-K.init(ARGV[1])
 local name = ARGV[2]
 local runId = ARGV[3]
 local closing = ARGV[4] == '1'

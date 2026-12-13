@@ -56,7 +56,7 @@ the defaults.
 | Environment variable                   | Option                | Default                  | Purpose                                                                            |
 | -------------------------------------- | --------------------- | ------------------------ | ---------------------------------------------------------------------------------- |
 | `WORKFLOW_REDIS_URL`, then `REDIS_URL` | `url`                 | `redis://localhost:6379` | Connection URL (`rediss://` for TLS)                                               |
-| —                                      | `redis`               | —                        | An existing `ioredis` connection; the World uses it and never closes it            |
+| —                                      | `redis`               | —                        | A caller-owned `ioredis` client. See [connection policy](#lost-redis-replies)      |
 | `WORKFLOW_REDIS_KEY_PREFIX`            | `keyPrefix`           | `workflow`               | Namespace of every key. Two Worlds with different prefixes share nothing           |
 | `WORKFLOW_REDIS_WORKER_CONCURRENCY`    | `workerConcurrency`   | `50`                     | Queue deliveries in flight per process                                             |
 | `WORKFLOW_REDIS_POLL_INTERVAL_MS`      | `pollIntervalMs`      | `500`                    | Fallback poll for due messages (pub/sub wakes consumers first)                     |
@@ -117,6 +117,49 @@ zero-retention purge, analytics, run encryption keys, deployment affinity.
 - **Memory.** Runs, events and streams stay in Redis until deleted. Size the
   instance for the retained history and set `maxmemory-policy noeviction`:
   an evicted key is lost data.
+
+### Lost Redis replies
+
+A dropped connection can hide a successful write. The World disables
+automatic replay on its command connection. An injected client with
+`autoResendUnfulfilledCommands: false` and no `reconnectOnError` callback
+can be used directly. Otherwise the World owns a duplicate with the same
+connection settings and selected database. A callback requesting reconnect
+and resend only triggers reconnection on that duplicate. If offline queuing
+is disabled, the private command connection buffers calls only during its
+first handshake. The original client keeps its settings and remains open
+after `world.close()`.
+
+- **Queue sends and stream writes.** One enqueue or physical stream batch
+  (including close) gets a unique operation ID. Redis records its argument
+  digest and result in the same script as the write. After a lost reply,
+  the World tries once more with the same ID. A matching receipt returns
+  the original result even if a worker already acknowledged the message.
+  A new API call gets a new ID. The SDK's live step key still deduplicates
+  sends only while its original message exists.
+- **Other writes.** A lost claim never starts a handler. An unsettled
+  delivery becomes eligible again when its lease expires. The World does
+  not replay settlements, event writes (including steps, hooks and rate
+  decisions), or snapshot saves and deletes after a disconnect. An explicit
+  Redis `NOSCRIPT` still allows loading and running the missing script.
+- **Unknown outcomes.** If the result cannot be established, these writes
+  report `WorkflowWorldError` with code `REDIS_WRITE_OUTCOME_UNKNOWN`.
+  Each attempt waits up to 10 seconds. A timeout does not cancel a command
+  already in transit. Inspect durable state before retrying. Reuse a hook's
+  `resumeId` for the same input, and use application idempotency keys
+  for irreversible effects. Queue delivery remains at least once.
+
+Receipt IDs carry a 30-second deadline. Redis refuses a first execution
+past that deadline or more than 35 seconds before it. Keep application and
+Redis clocks synchronized. Receipts expire 5 seconds after the deadline.
+Budget roughly 35 seconds of peak enqueue and stream batch volume under
+`<prefix>:receipt:*`. Local Redis 7.0 and 8.2 samples used 208–240 bytes
+per key with a 42-character prefix (`MEMORY USAGE`). Measure your own
+prefixes and allow for expiry overhead, replication and persistence.
+
+Upgrade all producers and workers. Older clients can still replay pending
+writes. No existing queued data needs migration. These protections depend
+on Redis retaining the receipt and its corresponding write together.
 
 ## Performance
 

@@ -1,7 +1,48 @@
 import { createHash } from 'node:crypto';
-import { Redis } from 'ioredis';
+import { MaxRetriesPerRequestError, Redis } from 'ioredis';
 import type { RedisWorldConfig } from './config.js';
-import { scriptError } from './errors.js';
+import { scriptError, UnknownWriteError } from './errors.js';
+
+export const WRITE_TIMEOUT_MS = 10_000;
+
+function lostResponse(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (
+    error instanceof MaxRetriesPerRequestError ||
+    error.name === 'AbortError'
+  ) {
+    return true;
+  }
+  return (
+    error.message === 'Connection is closed.' ||
+    error.message === 'Command timed out' ||
+    error.message.startsWith('Socket timeout.') ||
+    ('code' in error &&
+      ['ECONNRESET', 'EPIPE', 'ETIMEDOUT'].includes(String(error.code)))
+  );
+}
+
+/** Losing a response proves neither success nor failure. Never resend here. */
+export async function writeOnce<T>(
+  name: string,
+  command: Promise<T>
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new UnknownWriteError(name)),
+      WRITE_TIMEOUT_MS
+    );
+  });
+  try {
+    return await Promise.race([command, timeout]);
+  } catch (error) {
+    if (lostResponse(error)) throw new UnknownWriteError(name);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** One Lua script, loaded with EVALSHA and re-sent with EVAL on NOSCRIPT. */
 export interface LuaScript {
@@ -146,14 +187,18 @@ function logConnectionErrors(redis: Redis, label: string): void {
 
 async function quit(redis: Redis): Promise<void> {
   if (redis.status === 'end') return;
-  if (redis.status === 'wait') {
+  if (redis.status !== 'ready') {
     redis.disconnect();
     return;
   }
+  // A stalled connection may never answer QUIT either.
+  const timer = setTimeout(() => redis.disconnect(), 2_000);
   try {
     await redis.quit();
   } catch {
     redis.disconnect();
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -166,6 +211,8 @@ function createSignals(source: Redis): Signals {
     const created = source.duplicate({
       lazyConnect: false,
       enableAutoPipelining: false,
+      // SUBSCRIBE is issued immediately, while this new socket connects.
+      enableOfflineQueue: true,
     });
     logConnectionErrors(created, 'subscriber connection');
     created.on('message', (channel: string, message: string) => {
@@ -226,19 +273,56 @@ function createSignals(source: Redis): Signals {
   };
 }
 
-export function createConnections(config: RedisWorldConfig): RedisConnections {
-  const owned = config.redis === undefined;
-  const redis =
-    config.redis ??
-    new Redis(config.url, {
-      lazyConnect: true,
-      connectionName: 'better-world-redis',
-      // Commands issued in the same tick (concurrent creates, claims,
-      // settles) go out as one write: measured ~30% more script calls/s and
-      // ~40% less Redis CPU per call under 200-way concurrency. Order per
-      // connection is unchanged.
-      enableAutoPipelining: true,
+function commandClient(config: RedisWorldConfig): Redis {
+  const client = config.redis;
+  if (client) {
+    const { autoResendUnfulfilledCommands, reconnectOnError } = client.options;
+    if (!autoResendUnfulfilledCommands && !reconnectOnError) return client;
+    // Never change the caller's replay policy. duplicate() copies constructor
+    // options, but SELECT may have changed the active database since then.
+    const duplicate = client.duplicate({
+      db: client.condition?.select ?? client.options.db,
+      autoResendUnfulfilledCommands: false,
+      // ioredis interprets 2 as "reconnect AND resend". Keep the reconnect.
+      reconnectOnError: reconnectOnError
+        ? (error: Error) => Boolean(reconnectOnError(error))
+        : null,
     });
+    if (!client.options.enableOfflineQueue) {
+      // The caller can await its own connection, but cannot await our private
+      // duplicate. Accept commands during its first handshake only. Flush
+      // them on the first failed connection rather than waiting for retries.
+      const { maxRetriesPerRequest } = duplicate.options;
+      duplicate.options.enableOfflineQueue = true;
+      duplicate.options.maxRetriesPerRequest = 0;
+      const restore = () => {
+        duplicate.options.enableOfflineQueue = false;
+        duplicate.options.maxRetriesPerRequest = maxRetriesPerRequest;
+        duplicate.off('ready', restore);
+        duplicate.off('close', restore);
+      };
+      duplicate.once('ready', restore);
+      duplicate.once('close', restore);
+    }
+    return duplicate;
+  }
+  const owned = new Redis(config.url, {
+    lazyConnect: true,
+    connectionName: 'better-world-redis',
+    // Commands issued in the same tick (concurrent creates, claims,
+    // settles) go out as one write: measured ~30% more script calls/s and
+    // ~40% less Redis CPU per call under 200-way concurrency. Order per
+    // connection is unchanged.
+    enableAutoPipelining: true,
+  });
+  // ioredis gives URL query parameters precedence over constructor options.
+  owned.options.autoResendUnfulfilledCommands = false;
+  return owned;
+}
+
+export function createConnections(config: RedisWorldConfig): RedisConnections {
+  const redis = commandClient(config);
+  const owned = redis !== config.redis;
   if (owned) logConnectionErrors(redis, 'command connection');
   const signals = createSignals(redis);
   return {

@@ -24,7 +24,12 @@ import { decodeOptional } from '../codec.js';
 import type { WorldContext } from '../context.js';
 import { badRequest } from '../errors.js';
 import { CREATE_EVENT_SOURCE } from '../lua/events.js';
-import { evalScriptBuffer, luaScript, unwrapReply } from '../redis.js';
+import {
+  evalScriptBuffer,
+  luaScript,
+  unwrapReply,
+  writeOnce,
+} from '../redis.js';
 import {
   decodeHook,
   decodeRun,
@@ -261,11 +266,14 @@ export function createEventsStorage(ctx: WorldContext): RedisEventsStorage {
     });
     const reply = unwrapReply(
       CREATE_EVENT,
-      await evalScriptBuffer(
-        redis,
-        CREATE_EVENT,
-        [],
-        [keys.prefix, JSON.stringify(args.request), ...args.blobs]
+      await writeOnce(
+        CREATE_EVENT.name,
+        evalScriptBuffer(
+          redis,
+          CREATE_EVENT,
+          [],
+          [keys.prefix, JSON.stringify(args.request), ...args.blobs]
+        )
       )
     );
     const { echo } = args;

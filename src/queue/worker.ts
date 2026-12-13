@@ -20,6 +20,7 @@ import {
   type LuaScript,
   type ScriptArg,
   unwrapReply,
+  writeOnce,
 } from '../redis.js';
 import {
   createHttpTransport,
@@ -229,7 +230,13 @@ export function createWorker(
   const logClaimFailure = createLogLimiter();
 
   const run = async (script: LuaScript, args: ScriptArg[]) =>
-    unwrapReply(script, await evalScript(redis, script, [], [prefix, ...args]));
+    unwrapReply(
+      script,
+      await writeOnce(
+        script.name,
+        evalScript(redis, script, [], [prefix, ...args])
+      )
+    );
 
   /** The queue prefixes this process can deliver now; `'all'` with a reachable app. */
   async function deliverablePrefixes(): Promise<'all' | string[]> {
@@ -337,19 +344,22 @@ export function createWorker(
         max = deliverable !== 'all' && deliverable.length === 0 ? 0 : free;
         const reply = unwrapReply(
           QUEUE_CLAIM,
-          await evalScriptBuffer(
-            redis,
-            QUEUE_CLAIM,
-            [],
-            [
-              prefix,
-              Math.max(0, max),
-              config.visibilityTimeoutMs,
-              CLAIM_SCAN_LIMIT,
-              randomBytes(12).toString('hex'),
-              deliverable === 'all' ? '1' : '0',
-              ...(deliverable === 'all' ? [] : deliverable),
-            ]
+          await writeOnce(
+            QUEUE_CLAIM.name,
+            evalScriptBuffer(
+              redis,
+              QUEUE_CLAIM,
+              [],
+              [
+                prefix,
+                Math.max(0, max),
+                config.visibilityTimeoutMs,
+                CLAIM_SCAN_LIMIT,
+                randomBytes(12).toString('hex'),
+                deliverable === 'all' ? '1' : '0',
+                ...(deliverable === 'all' ? [] : deliverable),
+              ]
+            )
           )
         );
         const due = text(reply[0]);

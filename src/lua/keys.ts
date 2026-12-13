@@ -10,6 +10,7 @@
 export const LUA_KEYS = `
 local K = {}
 function K.init(prefix) K.p = prefix end
+function K.receipt(id) return K.p .. ':receipt:' .. id end
 local function K_run_base(runId) return K.p .. ':{' .. runId .. '}' end
 function K.run(runId) return K_run_base(runId) .. ':run' end
 function K.events(runId) return K_run_base(runId) .. ':ev' end

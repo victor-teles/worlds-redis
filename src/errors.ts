@@ -12,6 +12,15 @@ import {
 } from '@workflow/errors';
 import { AttributeValidationError } from '@workflow/world';
 
+/** ioredis errors can contain the entire command, including user data. */
+export class UnknownWriteError extends WorkflowWorldError {
+  constructor(operation: string) {
+    super(`Redis write outcome unknown for ${operation}`, {
+      code: 'REDIS_WRITE_OUTCOME_UNKNOWN',
+    });
+  }
+}
+
 /**
  * Error codes a Lua script may return in an `{ 'err', code, message,
  * extrasJson }` reply. Each maps to one `@workflow/errors` class.
