@@ -8,6 +8,7 @@ import {
 import { ulid } from 'ulid';
 import { afterAll, describe, expect, it } from 'vitest';
 import { createKeys } from '../src/keys.js';
+import { RUN_FINISH_RELEASE_LIMIT } from '../src/lua/hooks.js';
 import { createTestRedis, newRunId } from './helpers.js';
 import {
   createOf,
@@ -491,4 +492,124 @@ describe('hook reads', () => {
     );
     expect((await world.hooks.list({ runId: newRunId() })).data).toEqual([]);
   });
+});
+
+describe('hook list pages over unreadable hooks', () => {
+  /** Every hook id a list returns, following cursors as the CLI does. */
+  async function listAll(
+    w: typeof world,
+    params: { runId?: string; sortOrder?: 'asc' | 'desc'; limit: number }
+  ) {
+    const ids: string[] = [];
+    const cursors = new Set<string>();
+    let emptyPages = 0;
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await w.hooks.list({
+        runId: params.runId,
+        pagination: {
+          cursor,
+          limit: params.limit,
+          sortOrder: params.sortOrder,
+        },
+      });
+      expect(page.data.length).toBeLessThanOrEqual(params.limit);
+      ids.push(...page.data.map((h) => h.hookId));
+      if (!page.hasMore) return { ids, emptyPages };
+      if (page.data.length === 0) emptyPages++;
+      // @workflow/cli's fetchAllPages refuses a missing or repeated cursor.
+      expect(page.cursor).toBeTruthy();
+      expect(cursors.has(page.cursor!)).toBe(false);
+      cursors.add(page.cursor!);
+      cursor = page.cursor!;
+    }
+  }
+
+  it('pages both ways, globally and by run, across sparse indexes, returning each readable hook once', async () => {
+    const sparse = storageTestWorld('hooksparse');
+    const sk = createKeys(keyPrefixOf(sparse));
+    const sparseCreate = createOf(sparse);
+    try {
+      // 6,000 hooks of a finished run whose release an earlier version
+      // left to nobody: indexed, unreadable, and queued for no cleanup.
+      const done = await createRun(sparse);
+      const pad = (i: number) => String(i).padStart(5, '0');
+      await Promise.all(
+        Array.from({ length: 6000 }, (_, i) =>
+          sparseCreate(
+            done,
+            hookCreated(`hook_m${pad(i)}`, { token: newToken() })
+          )
+        )
+      );
+      await sparseCreate(
+        done,
+        event('run_completed', { specVersion: SPEC9, eventData: {} })
+      );
+      await redis.del(sk.runCleanups(), sk.runCleanup(done));
+      expect(await redis.zcard(sk.hooks())).toBe(
+        6000 - RUN_FINISH_RELEASE_LIMIT
+      );
+      // Readable hooks at both ends and in the middle.
+      const active = await createRun(sparse);
+      const readable = ['hook_a', 'hook_m03000a', 'hook_z'];
+      for (const hookId of readable) {
+        await sparseCreate(active, hookCreated(hookId, { token: newToken() }));
+      }
+      for (const sortOrder of ['asc', 'desc'] as const) {
+        const expected =
+          sortOrder === 'asc' ? readable : [...readable].reverse();
+        for (const limit of [1, 2, 1000]) {
+          const global = await listAll(sparse, { sortOrder, limit });
+          expect(global.ids).toEqual(expected);
+          expect(global.emptyPages).toBe(0);
+          const byRun = await listAll(sparse, {
+            runId: active,
+            sortOrder,
+            limit,
+          });
+          expect(byRun.ids).toEqual(expected);
+          expect(
+            (await listAll(sparse, { runId: done, sortOrder, limit })).ids
+          ).toEqual([]);
+        }
+      }
+      // A full page stops before the next readable hook, never past it.
+      const first = await sparse.hooks.list({ pagination: { limit: 1 } });
+      expect(first.data.map((h) => h.hookId)).toEqual(['hook_a']);
+      const second = await sparse.hooks.list({
+        pagination: { limit: 1, cursor: first.cursor! },
+      });
+      expect(second.data.map((h) => h.hookId)).toEqual(['hook_m03000a']);
+      expect(second.hasMore).toBe(true);
+
+      // The dashboard hides navigation when the page is empty. Leave only
+      // the middle hook visible so both ends require multiple Lua slices.
+      for (const hookId of ['hook_a', 'hook_z']) {
+        await sparseCreate(
+          active,
+          event('hook_disposed', { correlationId: hookId })
+        );
+      }
+      for (const sortOrder of ['asc', 'desc'] as const) {
+        const page = await sparse.hooks.list({
+          pagination: { sortOrder, limit: 1 },
+        });
+        expect(page.data.map((h) => h.hookId)).toEqual(['hook_m03000a']);
+        expect(page.hasMore).toBe(false);
+      }
+
+      // Maintenance's backfill deletes the leftovers; one page then does.
+      for (;;) {
+        if ((await sparse.runMaintenance()).status === 'idle') break;
+      }
+      expect(await redis.zcard(sk.hooks())).toBe(1);
+      expect(await redis.zcard(sk.runHooks(done))).toBe(0);
+      const all = await sparse.hooks.list({ pagination: { limit: 10 } });
+      expect(all.data.map((h) => h.hookId)).toEqual(['hook_m03000a']);
+      expect(all.hasMore).toBe(false);
+    } finally {
+      await sparse.close();
+    }
+  }, 60_000);
 });

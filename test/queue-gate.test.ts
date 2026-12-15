@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { newRunId, uniquePrefix } from './helpers.js';
 import {
   createTestQueue,
+  type Delivery,
   held,
   QUEUE,
   recordDeliveries,
@@ -64,20 +65,20 @@ describe('queue run gate', () => {
       () => of(otherRunId).length,
       (n) => n === 1
     );
-    // Each wake was claimed, found the gate held and was coalesced.
+    // One pending message remains off the due indexes until coverage.
     await until(
       () =>
-        Promise.all(wakes.map((w) => storedMessage(test, w.messageId!))).then(
-          (stored) => stored.every((m) => Object.keys(m).length === 0)
+        test.ctx.redis.hget(
+          test.ctx.keys.queueGate(`__wkf_workflow_${runId}`),
+          'pending'
         ),
-      (gone) => gone
+      (n) => n === '3'
     );
-    expect(
-      await test.ctx.redis.hget(
-        test.ctx.keys.queueGate(`__wkf_workflow_${runId}`),
-        'pending'
-      )
-    ).toBe('3');
+    const stored = await Promise.all(
+      wakes.map((w) => storedMessage(test, w.messageId!))
+    );
+    expect(stored.filter((m) => m.state === 'pending')).toHaveLength(1);
+    expect(stored.filter((m) => Object.keys(m).length === 0)).toHaveLength(2);
     expect(of(runId)).toHaveLength(1);
     gate.release();
 
@@ -98,6 +99,8 @@ describe('queue run gate', () => {
     expect(first!.invocationStartedAt).toBeDefined();
     expect(rerun!.invocationStartedAt).toBe(first!.invocationStartedAt);
     expect(await storedMessage(test, messageId!)).toEqual({});
+    for (const wake of wakes)
+      expect(await storedMessage(test, wake.messageId!)).toEqual({});
   });
 
   it('hands the message off once a hold used up its 32 re-runs, so the pending wake is still covered', async () => {
@@ -109,7 +112,7 @@ describe('queue run gate', () => {
       const sent = await wake(test, runId);
       await until(
         () => storedMessage(test, sent.messageId!),
-        (m) => Object.keys(m).length === 0
+        (m) => m.state === 'pending'
       );
     });
     const { messageId } = await wake(test, runId);
@@ -160,14 +163,18 @@ describe('queue run gate', () => {
       queuePublishRequestedAtMs: 20,
     };
     const traceCarrier = { traceparent: '00-abc-def-01' };
-    const timed = await wake(test, runId, {
+    await wake(test, runId, {
       hookResumeTiming: absorbedTiming,
       traceCarrier,
       wakeEventId: 'evnt_absorbed',
     });
     await until(
-      () => storedMessage(test, timed.messageId!),
-      (m) => Object.keys(m).length === 0
+      () =>
+        test.ctx.redis.hget(
+          test.ctx.keys.queueGate(`__wkf_workflow_${runId}`),
+          'pending'
+        ),
+      (n) => n === '2'
     );
     gate.release();
     await until(
@@ -201,7 +208,7 @@ describe('queue run gate', () => {
     const plain = await wake(test, secondRunId);
     await until(
       () => storedMessage(test, plain.messageId!),
-      (m) => Object.keys(m).length === 0
+      (m) => m.state === 'pending'
     );
     secondGate.release();
     await until(
@@ -235,7 +242,7 @@ describe('queue run gate', () => {
     const timed = await wake(test, runId, { hookResumeTiming: absorbedTiming });
     await until(
       () => storedMessage(test, timed.messageId!),
-      (m) => Object.keys(m).length === 0
+      (m) => m.state === 'pending'
     );
     gate.release();
     await until(
@@ -441,49 +448,146 @@ describe('queue run gate', () => {
   });
 
   it('never runs two orchestrator deliveries of one run at once across two Worlds', async () => {
+    // One slot each, so barriers, not scheduling luck, decide which World
+    // holds what: A holds run X, B holds run Y, then B meets X's gate.
     const keyPrefix = uniquePrefix('gate');
-    const a = make({ keyPrefix });
-    const b = make({ keyPrefix });
-    const runIds = [newRunId(), newRunId(), newRunId()];
+    const a = createTestQueue({ keyPrefix, workerConcurrency: 1 });
+    const b = createTestQueue({ keyPrefix, workerConcurrency: 1 });
+    const [x, y, z] = [newRunId(), newRunId(), newRunId()] as const;
+    const holdA = held();
+    const holdB = held();
     const active = new Map<string, number>();
+    const completed: string[] = [];
     let overlaps = 0;
-    let total = 0;
-    const consume = async (delivery: { body: Record<string, unknown> }) => {
+    let finished = false;
+    let late = 0;
+    const consume = async (delivery: Delivery) => {
+      if (finished) late++;
       const runId = delivery.body.runId as string;
       const now = (active.get(runId) ?? 0) + 1;
       active.set(runId, now);
       if (now > 1) overlaps++;
-      total++;
-      await new Promise((resolve) =>
-        setTimeout(resolve, 5 + Math.random() * 15)
-      );
-      active.set(runId, (active.get(runId) ?? 1) - 1);
+      try {
+        if (delivery.body.hold === 'a') await holdA.released;
+        else if (delivery.body.hold === 'b') await holdB.released;
+        // A fixed yield keeps each delivery open across other claims.
+        else await new Promise((resolve) => setTimeout(resolve, 5));
+      } finally {
+        active.set(runId, (active.get(runId) ?? 1) - 1);
+        completed.push(delivery.messageId);
+      }
     };
     const byA = recordDeliveries(a.queue, consume);
     const byB = recordDeliveries(b.queue, consume);
-    await Promise.all([a.queue.start(), b.queue.start()]);
-    const sends: Promise<unknown>[] = [];
-    for (let i = 0; i < 20; i++) {
-      for (const runId of runIds) {
-        // Start messages cannot be coalesced: every one is delivered.
-        sends.push(
-          (i % 2 === 0 ? a : b).queue.queue(QUEUE, {
-            runId,
-            runSpecVersion: SPEC9,
-            completeWaits: [`w${i}`],
-          })
-        );
+    const gateKey = (runId: string) =>
+      a.ctx.keys.queueGate(`__wkf_workflow_${runId}`);
+    const waitingKey = (runId: string) =>
+      a.ctx.keys.queueGateWaiting(`__wkf_workflow_${runId}`);
+    // Wait-completion messages cannot be coalesced: every one is delivered.
+    const send = (
+      via: TestQueue,
+      runId: string,
+      i: number,
+      extra: Record<string, unknown> = {}
+    ) =>
+      via.queue.queue(QUEUE, {
+        runId,
+        runSpecVersion: SPEC9,
+        completeWaits: [`${runId}-w${i}`],
+        ...extra,
+      });
+    const sent: string[] = [];
+    try {
+      await a.queue.start();
+      const x0 = await send(a, x, 0, { hold: 'a' });
+      sent.push(x0.messageId!);
+      await until(
+        () => byA.of(x).length,
+        (n) => n === 1
+      );
+
+      await b.queue.start();
+      const y0 = await send(b, y, 0, { hold: 'b' });
+      sent.push(y0.messageId!);
+      await until(
+        () => byB.of(y).length,
+        (n) => n === 1
+      );
+      expect(byA.deliveries.map((d) => d.messageId)).toEqual([x0.messageId]);
+      expect(byB.deliveries.map((d) => d.messageId)).toEqual([y0.messageId]);
+
+      // Both slots are taken: the second X stays due until one frees.
+      const x1 = await send(a, x, 1);
+      sent.push(x1.messageId!);
+      await settle(200);
+      expect((await storedMessage(a, x1.messageId!)).state).toBe('due');
+
+      // Only B frees: B claims X's second message and finds A's gate.
+      holdB.release();
+      await until(
+        () => storedMessage(a, x1.messageId!),
+        (m) => m.state === 'gated'
+      );
+      expect(await a.ctx.redis.hget(gateKey(x), 'owner')).toBe(x0.messageId);
+      expect(await a.ctx.redis.lrange(waitingKey(x), 0, -1)).toEqual([
+        x1.messageId,
+      ]);
+      expect(active.get(x)).toBe(1);
+      expect(byA.deliveries).toHaveLength(1);
+      expect(byB.deliveries).toHaveLength(1);
+
+      // The other 57, each with its own wait name, across the three runs.
+      const rest: Promise<{ messageId: string | null }>[] = [];
+      for (let i = 0; i < 20; i++) {
+        for (const runId of [x, y, z]) {
+          if ((runId === x && i < 2) || (runId === y && i === 0)) continue;
+          rest.push(send(rest.length % 2 === 0 ? a : b, runId, i));
+        }
       }
+      for (const { messageId } of await Promise.all(rest)) {
+        sent.push(messageId!);
+      }
+      expect(new Set(sent).size).toBe(60);
+      holdA.release();
+
+      await until(
+        () => completed.length,
+        (n) => n >= 60,
+        20_000
+      );
+      await until(
+        async () => {
+          const gates = await a.ctx.redis.exists(
+            ...[x, y, z].flatMap((runId) => [gateKey(runId), waitingKey(runId)])
+          );
+          const stored = await Promise.all(
+            sent.map((id) => storedMessage(a, id))
+          );
+          return gates + stored.filter((m) => Object.keys(m).length).length;
+        },
+        (n) => n === 0
+      );
+      finished = true;
+    } finally {
+      holdA.release();
+      holdB.release();
+      await Promise.all([a.close(), b.close()]);
     }
-    await Promise.all(sends);
-    await until(
-      () => total,
-      (n) => n === 60,
-      20_000
+
+    // Every message once, one delivery of a run at a time, both Worlds.
+    const delivered = [...byA.deliveries, ...byB.deliveries].map(
+      (d) => d.messageId
     );
+    expect(delivered).toHaveLength(60);
+    expect(new Set(delivered)).toEqual(new Set(sent));
+    expect(completed).toHaveLength(60);
     expect(overlaps).toBe(0);
-    // Both Worlds consumed.
-    expect(byA.deliveries.length).toBeGreaterThan(0);
-    expect(byB.deliveries.length).toBeGreaterThan(0);
+    expect(late).toBe(0);
+    expect([...active.values()].every((n) => n === 0)).toBe(true);
+    expect(byA.deliveries[0]!.messageId).toBe(sent[0]);
+    expect(byB.deliveries[0]!.messageId).toBe(sent[1]);
+    for (const runId of [x, y, z]) {
+      expect(byA.of(runId).length + byB.of(runId).length).toBe(20);
+    }
   }, 30_000);
 });

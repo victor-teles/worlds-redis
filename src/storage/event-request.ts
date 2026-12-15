@@ -11,9 +11,12 @@ import type {
 } from '@workflow/world';
 import {
   EventTypeSchema,
+  getQueueTopicPrefix,
+  getRunQueueNamespace,
   isChildEntityCreationEvent,
   isRateEventType,
   isStartHookId,
+  readRunRetention,
   SPEC_VERSION_CURRENT,
   START_HOOK_CANDIDATE_MAX_AGE_MS,
   startHookId,
@@ -22,7 +25,9 @@ import {
   validateUlidTimestamp,
 } from '@workflow/world';
 import { encode } from '../codec.js';
+import { isStrictDeploymentId } from '../config.js';
 import { badRequest } from '../errors.js';
+import { userStreamName } from '../streamer.js';
 import { rateScriptRequest } from './rate.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -183,8 +188,27 @@ function attributeChangesOf(attributes: Record<string, string> | undefined) {
   }));
 }
 
+/**
+ * Zero retention, decided once, at creation: only the literal `'0'` of
+ * `$retention` (`readRunRetention`, shared with every World). A value this
+ * version does not implement keeps the World's default, with a warning.
+ */
+function retentionOf(
+  runId: string,
+  attributes: Record<string, string> | undefined
+): '0' | undefined {
+  const retention = readRunRetention(attributes);
+  if (retention.unsupported) {
+    console.warn(
+      `[better-world-redis] run "${runId}" asked for retention ${JSON.stringify(retention.raw)}, which this World does not implement (only "0"); keeping its data.`
+    );
+  }
+  return retention.mode === 'none' ? '0' : undefined;
+}
+
 /** Run fields for `create_run` in the script, plus their blobs. */
 function runFields(
+  runId: string,
   data: RunCreationData,
   specVersion: number,
   blob: (name: string, value: unknown) => void
@@ -202,13 +226,51 @@ function runFields(
   blob('input', data.input);
   blob('executionContext', data.executionContext);
   blob('dynamicWorkflowCode', data.dynamicWorkflowCode);
+  const retention = retentionOf(runId, data.attributes);
   return withoutUndefined({
     deploymentId: data.deploymentId,
     workflowName: data.workflowName,
     specVersion,
     encryptionPublicKey: data.encryptionPublicKey,
     attributes: JSON.stringify(data.attributes ?? {}),
+    queuePrefix: recordedQueuePrefix(data.executionContext),
+    retention,
+    // Its default user stream, which zero retention needs to own.
+    streamBase: retention === '0' ? userStreamName(runId) : undefined,
   });
+}
+
+/**
+ * The queue prefix a run's orchestrator wakes travel on, when its creation
+ * recorded a valid namespace (`executionContext.queueNamespace`): stored on
+ * the run (`queuePrefix`) so the queue sends every SDK-shaped wake of the
+ * run there, whichever namespace its producer defaults to. `undefined`
+ * when none is recorded: the World's configured namespace then applies,
+ * as `getRunQueueNamespace` documents.
+ */
+export function recordedQueuePrefix(
+  executionContext: unknown
+): string | undefined {
+  const namespace = getRunQueueNamespace(executionContext);
+  return namespace === undefined
+    ? undefined
+    : getQueueTopicPrefix('workflow', namespace);
+}
+
+/**
+ * Strict routing pins every run it creates to one build: a creation that
+ * names none (`'redis'`, `'latest'`, a version tag, a malformed id) is
+ * refused before anything is written, as the queue refuses its start
+ * message. Runs already stored are read as they are.
+ */
+function deploymentRefusal(
+  strict: boolean,
+  deploymentId: unknown
+): string | undefined {
+  if (!strict || isStrictDeploymentId(deploymentId)) {
+    return undefined;
+  }
+  return `Workflow run names deployment ${JSON.stringify(deploymentId)}, which strict routing cannot pin: name one build`;
 }
 
 /**
@@ -311,6 +373,8 @@ export function createScriptArgs(input: {
   data: AnyEventRequest;
   params: CreateEventParams | undefined;
   nowMs: number;
+  /** `deploymentRouting: 'strict'`: a run created must name one build. */
+  strictDeployments?: boolean;
 }): CreateScriptArgs {
   const { runId, data, params, nowMs } = input;
   const eventType = data.eventType as string;
@@ -397,7 +461,12 @@ export function createScriptArgs(input: {
         }
         if (invalid) throw badRequest(invalid);
       }
-      request.run = runFields(creation, specVersion, blob);
+      const refusal = deploymentRefusal(
+        input.strictDeployments === true,
+        creation.deploymentId
+      );
+      if (refusal) throw badRequest(refusal, 'deployment-invalid');
+      request.run = runFields(runId, creation, specVersion, blob);
       if (creation.startHook) {
         request.startHook = startHookRequest(
           runId,
@@ -411,10 +480,25 @@ export function createScriptArgs(input: {
     }
     case 'run_started': {
       const seed = eventData as Partial<RunCreationData> | undefined;
-      if (seed?.deploymentId && seed.workflowName && seed.input !== undefined) {
+      const seedRefusal =
+        seed?.deploymentId && seed.workflowName && seed.input !== undefined
+          ? deploymentRefusal(
+              input.strictDeployments === true,
+              seed.deploymentId
+            )
+          : undefined;
+      if (seedRefusal) {
+        // Never creates the run; a stored run starts as before (the script
+        // refuses only when it would have created one).
+        request.seedRefusal = seedRefusal;
+      } else if (
+        seed?.deploymentId &&
+        seed.workflowName &&
+        seed.input !== undefined
+      ) {
         const creation = seed as RunCreationData;
         request.resilient = true;
-        request.run = runFields(creation, specVersion, blob);
+        request.run = runFields(runId, creation, specVersion, blob);
         if (creation.startHook) {
           request.startHook = startHookRequest(
             runId,

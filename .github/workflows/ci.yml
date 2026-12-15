@@ -15,15 +15,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    name: Lint, typecheck, build, test
+  redis:
+    name: Lint, typecheck, build, test (Redis ${{ matrix.redis }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      # Keep both legs running and visible when one fails.
+      fail-fast: false
+      matrix:
+        # The oldest Redis this World supports, and a current 8.x line.
+        # Exact patches: bump them deliberately.
+        redis: ["7.0.15", "8.2.3"]
 
     services:
       redis:
-        # The oldest Redis this World supports.
-        image: redis:7-alpine
+        image: redis:${{ matrix.redis }}-alpine
         ports:
           - 6379:6379
         options: >-
@@ -36,6 +42,8 @@ jobs:
       # test/global-setup.ts uses this instead of starting a container. Each
       # test file isolates itself with a key prefix of its own.
       WORKFLOW_REDIS_URL: redis://localhost:6379
+      # test/global-setup.ts fails the run on any other server version.
+      WORKFLOW_REDIS_EXPECT_VERSION: ${{ matrix.redis }}
 
     steps:
       - name: Checkout
@@ -49,6 +57,18 @@ jobs:
           runtime: node@24
           cache: true
 
+      - name: Redis server version
+        env:
+          SERVICE: ${{ job.services.redis.id }}
+          EXPECTED: ${{ matrix.redis }}
+        run: |
+          version="$(docker exec "$SERVICE" redis-cli INFO server | tr -d '\r' | sed -n 's/^redis_version://p')"
+          echo "Redis $version"
+          if [ "$version" != "$EXPECTED" ]; then
+            echo "::error::Redis $version is not the configured $EXPECTED"
+            exit 1
+          fi
+
       - name: Lint
         run: pnpm lint
 
@@ -60,3 +80,23 @@ jobs:
 
       - name: Test
         run: pnpm test
+
+  # The stable check name branch protection and the release workflow rely
+  # on: it passes only when every Redis leg passed, and fails when a leg
+  # failed, was cancelled or was skipped.
+  check:
+    name: Lint, typecheck, build, test
+    needs: redis
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every Redis leg
+        env:
+          RESULT: ${{ needs.redis.result }}
+        run: |
+          echo "Redis legs: $RESULT"
+          if [ "$RESULT" != "success" ]; then
+            echo "::error::A Redis leg did not succeed ($RESULT)"
+            exit 1
+          fi

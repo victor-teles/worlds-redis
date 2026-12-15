@@ -10,17 +10,17 @@ Factory added plans 002–018 on 2026-12-13 against `f499bcf`. Plan 001 is the c
 | --- | --- | --- | --- | --- | --- |
 | [001](001-redis-world.md) | Ship the Workflow SDK v5 Redis World with default spec 10 and upstream E2E coverage | P1 | L | — | DONE (2026-12-06, local gates and upstream E2E) |
 | [002](002-reconnect-safety.md) | Prevent duplicate writes when Redis replies are lost | P0 | L | 001 | DONE (2026-12-13, local Redis 7.0.15 and 8.2.3, 368 passed and 21 skipped each, 12/12 compiled-package probes) |
-| [003](003-consumer-progress.md) | Keep consumers polling and serve every eligible queue prefix | P0 | M | 002 | TODO |
-| [004](004-pending-wakes.md) | Preserve pending wakes and bound gate cleanup | P0 | M | 003 | TODO |
-| [005](005-delivery-recovery.md) | Validate delivery responses and recover exhausted messages | P0 | L | 004 | TODO |
-| [006](006-worker-drain.md) | Drain active deliveries and stop work on lost leases | P1 | M | 005 | TODO |
-| [007](007-redis-ci.md) | Make worker contention deterministic and test Redis 7.0 and 8.x on every PR | P1 | S | 006 | TODO |
-| [008](008-deployment-recovery.md) | Route pinned runs to their build and recover only runnable work | P1 | L | 005, 006 | TODO |
-| [009](009-redis-disaster-recovery.md) | Correct failover guarantees and rehearse Redis recovery | P1 | M | 001 | TODO |
-| [010](010-bounded-maintenance.md) | Bound hook expiry, listing and terminal cleanup work | P1 | L | 001 | TODO |
-| [011](011-stream-ownership.md) | Make run-scoped stream access safe without breaking global names | P1 | M | 002 | TODO |
-| [012](012-payload-retention.md) | Honor zero retention and provide resumable payload pruning | P1 | L | 008, 010, 011 | TODO |
-| [013](013-run-encryption.md) | Add opt-in SDK run encryption with safe key rotation | P1 | M | 012 | TODO |
+| [003](003-consumer-progress.md) | Keep consumers polling and serve every eligible queue prefix | P0 | M | 002 | DONE (2026-12-13, local Redis 7.0.15 and 8.2.3, 382 passed and 21 skipped each, compiled legacy recovery behind 10,000 messages and 5 idle claims in 5 intervals) |
+| [004](004-pending-wakes.md) | Preserve pending wakes and bound gate cleanup | P0 | M | 003 | DONE (2026-12-13, local Redis 7.0.15 and 8.2.3, 391 passed and 21 skipped each, compiled wake recovery during a 60-second retry and one successor from 10,000 waiters) |
+| [005](005-delivery-recovery.md) | Validate delivery responses and recover exhausted messages | P0 | L | 004 | DONE (2026-12-13, local Redis 7.0.15 and 8.2.3, 441 passed and 21 skipped each after review, isolated packed Next.js Turbopack prod on Redis 7.0.15 at SDK 5382eb3 passed 213 and skipped 3) |
+| [006](006-worker-drain.md) | Drain active deliveries and stop work on lost leases | P1 | M | 005 | DONE (2026-12-13, local Redis 7.0.15 and 8.2.3, 441 passed and 21 skipped each after review, including crash, delayed renewal and deadline regressions) |
+| [007](007-redis-ci.md) | Make worker contention deterministic and test Redis 7.0 and 8.x on every PR | P1 | S | 006 | DONE (2026-12-13, local Redis 7.0.15 and 8.2.3, 25 contention runs each plus 20 each after review, 441 passed and 21 skipped each, actionlint passed, hosted CI pending) |
+| [008](008-deployment-recovery.md) | Route pinned runs to their build and recover only runnable work | P1 | L | 005, 006 | DONE (2026-12-13, Redis 7.0.15 and 8.2.3, 488 passed and 21 skipped each after review. Packed Next.js Turbopack prod on Redis 7.0.15 at SDK 5382eb3 passed 213 and skipped 3) |
+| [009](009-redis-disaster-recovery.md) | Correct failover guarantees and rehearse Redis recovery | P1 | M | 001 | DONE (2026-12-13, Redis 7.0.15 and 8.8.0 local restart, restore, stale and healthy promotion, and teardown drills passed. Stale promotion admitted twice in 10–17 ms) |
+| [010](010-bounded-maintenance.md) | Bound hook expiry, listing and terminal cleanup work | P1 | L | 001 | DONE (2026-12-13, Redis 7.0.15 and 8.2.3, 488 passed and 21 skipped each. Reclaimed 10,000 expired hooks. The 10,000-wait and 10,000-hook finish took under 2 ms locally) |
+| [011](011-stream-ownership.md) | Make run-scoped stream access safe without breaking global names | P1 | M | 002 | IN PROGRESS (011–012 passed 232 focused and 554 full with 21 skips on Redis 7.0.15 and 8.2.3, combined review pending) |
+| [012](012-payload-retention.md) | Honor zero retention and provide resumable payload pruning | P1 | L | 008, 010, 011 | IN PROGRESS (554 passed and 21 skipped with three test workers on Redis 7.0.15 and 8.2.3, legacy inventory resumed across 50,000 unrelated keys, rollout notes and review pending) |
+| [013](013-run-encryption.md) | Add opt-in SDK run encryption with safe key rotation | P1 | M | 012 | IN PROGRESS |
 | [014](014-operational-signals.md) | Expose worker health, queue lag and Redis pressure safely | P1 | M | 008, 009, 010, 012 | TODO |
 | [015](015-release-evidence.md) | Require release checks and schedule Redis recovery drills | P1 | L | 007, 008, 009, 012, 013, 014 | TODO |
 | [016](016-queue-batching.md) | Batch queue sends with ordered per-message results | P2 | M | 015 | TODO |

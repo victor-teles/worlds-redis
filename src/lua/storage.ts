@@ -74,8 +74,24 @@ export function luaKeysFor(...sources: string[]): string {
     .join('\n');
 }
 
+/**
+ * Whether a run's payloads expired: zero retention at its finish, or
+ * `runs.deleteDataMany` (`lua/retention.ts`). The run's `expiredAt`, or,
+ * for a candidate that was never created, its purge record's. Monotonic:
+ * nothing ever clears either field, so a reader that checks it after
+ * reading bytes and finds it unset read them while they were readable.
+ */
+export const LUA_RUN_EXPIRED = `
+local function run_expired(runId)
+  return redis.call('HEXISTS', K.run(runId), 'expiredAt') == 1
+    or redis.call('HEXISTS', K.runPurge(runId), 'expiredAt') == 1
+end
+`;
+
 export const LUA_STORAGE = `
 local S = {}
+${LUA_RUN_EXPIRED}
+S.run_expired = run_expired
 
 -- TERMINAL_WORKFLOW_RUN_STATUSES, baked in.
 S.TERMINAL_RUN = ${luaSet(TERMINAL_WORKFLOW_RUN_STATUSES)}
@@ -107,7 +123,8 @@ end
 
 -- The one test of whether a hook token is live: its owner's run exists and
 -- has not ended, or the token's retention is still in the future. A token
--- that is not live is free; whoever looks it up next clears it.
+-- that is not live is free at once: whoever looks it up next clears it, and
+-- maintenance (lua/hooks.ts) clears the rest in bounded pages.
 --
 -- An owner with no run is a start-hook candidate admitted without its run
 -- (a state this World's one-script admission never leaves, but the contract
@@ -123,20 +140,48 @@ function S.token_is_live(ownerRunId, retentionUntil, nowMs)
   return untilMs ~= nil and untilMs > nowMs
 end
 
--- Deletes a hook entity and its indexes, and its token when it still owns it.
+-- A hook's member in K.hookExpiry().
+function S.expiry_member(runId, hookId)
+  return cjson.encode({ runId, hookId })
+end
+
+-- Deletes a hook entity and its indexes. The global references (its id's
+-- owner and the token) go only while they still name this run's hook: a
+-- later hook may have taken either over.
 function S.delete_hook(runId, hookId, token)
   redis.call('DEL', K.hook(runId, hookId))
   redis.call('ZREM', K.runHooks(runId), hookId)
+  redis.call('ZREM', K.hookExpiry(), S.expiry_member(runId, hookId))
   if redis.call('GET', K.hookId(hookId)) == runId then
     redis.call('DEL', K.hookId(hookId))
     redis.call('ZREM', K.hooks(), hookId)
   end
   if token then
     local tokenKey = K.hookToken(token)
-    if redis.call('HGET', tokenKey, 'hookId') == hookId then
+    local owner = redis.call('HMGET', tokenKey, 'runId', 'hookId')
+    if owner[1] == runId and owner[2] == hookId then
       redis.call('DEL', tokenKey)
     end
   end
+end
+
+-- Zero retention is decided when a run is created (its \`retention\` field,
+-- lua/retention.ts): a later change of \`$retention\` that would reverse
+-- that decision is refused, before any write. A change that leaves it as
+-- it is (including to a run created before the field existed) is not.
+function S.retention_refusal(policy, changes, mergedJson)
+  local touched = false
+  for _, change in ipairs(changes) do
+    if change.key == '$retention' then touched = true end
+  end
+  if not touched then return nil end
+  local value = cjson.decode(mergedJson)['$retention']
+  if (value == '0') ~= (policy == '0') then
+    return S.err('world-error',
+      'The $retention attribute of a run is decided when it is created and cannot change',
+      { status = 409, code = 'RETENTION_FIXED' })
+  end
+  return nil
 end
 
 -- Merges attribute changes ({ key, value } with value null deleting) into a

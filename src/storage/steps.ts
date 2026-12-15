@@ -16,12 +16,24 @@ type StepsStorage = Storage['steps'];
 export function createStepsStorage(ctx: WorldContext): StepsStorage {
   const { keys, redis } = ctx;
 
+  /**
+   * Whether the run expired, read after the step fields: expiry is never
+   * undone, so fields read before an unset answer were readable then.
+   */
   async function get(runId: string, stepId: string, params?: GetStepParams) {
-    const fields = fieldsOfRecord(
-      await redis.hgetallBuffer(keys.step(runId, stepId))
-    );
+    const [[fieldsError, record], [expiredError, expired]] = ((await redis
+      .pipeline()
+      .hgetallBuffer(keys.step(runId, stepId))
+      .hexists(keys.run(runId), 'expiredAt')
+      .exec()) ?? []) as [Error | null, unknown][];
+    if (fieldsError) throw fieldsError;
+    if (expiredError) throw expiredError;
+    const fields = fieldsOfRecord(record as Record<string, Buffer>);
     if (!fields) throw new WorkflowWorldError(`Step not found: ${stepId}`);
-    return filterStep(decodeStep(runId, stepId, fields), params?.resolveData);
+    return filterStep(
+      decodeStep(runId, stepId, fields, Number(expired) === 1),
+      params?.resolveData
+    );
   }
 
   async function list(params: ListWorkflowRunStepsParams) {
@@ -53,7 +65,12 @@ export function createStepsStorage(ctx: WorldContext): StepsStorage {
     for (const stepId of pageIds) {
       pipeline.hgetallBuffer(keys.step(params.runId, stepId));
     }
+    // After the fields, as in get().
+    pipeline.hexists(keys.run(params.runId), 'expiredAt');
     const replies = pageIds.length > 0 ? ((await pipeline.exec()) ?? []) : [];
+    const [expiredError, expiredReply] = replies[pageIds.length] ?? [];
+    if (expiredError) throw expiredError;
+    const expired = Number(expiredReply) === 1;
     const data: (Step | StepWithoutData)[] = [];
     pageIds.forEach((stepId, i) => {
       const [error, record] = replies[i] ?? [];
@@ -62,7 +79,7 @@ export function createStepsStorage(ctx: WorldContext): StepsStorage {
       if (fields) {
         data.push(
           filterStep(
-            decodeStep(params.runId, stepId, fields),
+            decodeStep(params.runId, stepId, fields, expired),
             params.resolveData
           )
         );

@@ -31,6 +31,7 @@ import {
   filterRun,
   runFieldsFor,
 } from './entities.js';
+import { createRetentionStorage } from './retention.js';
 
 const RUNS_LIST = luaScript('runs.list', ...RUNS_LIST_SOURCE);
 const SET_ATTRIBUTES = luaScript(
@@ -236,5 +237,6 @@ export function createRunsStorage(ctx: WorldContext): RunsStorage {
       RunsStorage['waitForTerminalStatus']
     >,
     experimentalSetAttributes,
+    deleteDataMany: createRetentionStorage(ctx).deleteDataMany,
   };
 }

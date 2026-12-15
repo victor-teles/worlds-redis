@@ -39,8 +39,9 @@ await world.start(); // optional: start the queue consumers now
 The package has a named `createWorld` export (the Workflow CLI needs it) and
 the same function as its default export. Queue consumers start lazily, in
 whichever process first enqueues a message, so an app that never calls
-`start()` still processes its runs. `start()` also re-wakes the runs that
-were active when the process last stopped.
+`start()` still processes its runs. `start()` also runs one
+[recovery sweep](#recovery-of-lost-wakes): it wakes the active runs whose
+last recorded work no queued wake covers.
 
 A local Redis for development:
 
@@ -53,19 +54,27 @@ docker compose up -d   # redis:7-alpine with AOF on, port 6379
 Options passed to `createWorld()` win over the environment, which wins over
 the defaults.
 
-| Environment variable                   | Option                | Default                  | Purpose                                                                            |
-| -------------------------------------- | --------------------- | ------------------------ | ---------------------------------------------------------------------------------- |
-| `WORKFLOW_REDIS_URL`, then `REDIS_URL` | `url`                 | `redis://localhost:6379` | Connection URL (`rediss://` for TLS)                                               |
-| —                                      | `redis`               | —                        | A caller-owned `ioredis` client. See [connection policy](#lost-redis-replies)      |
-| `WORKFLOW_REDIS_KEY_PREFIX`            | `keyPrefix`           | `workflow`               | Namespace of every key. Two Worlds with different prefixes share nothing           |
-| `WORKFLOW_REDIS_WORKER_CONCURRENCY`    | `workerConcurrency`   | `50`                     | Queue deliveries in flight per process                                             |
-| `WORKFLOW_REDIS_POLL_INTERVAL_MS`      | `pollIntervalMs`      | `500`                    | Fallback poll for due messages (pub/sub wakes consumers first)                     |
-| `WORKFLOW_REDIS_VISIBILITY_TIMEOUT_MS` | `visibilityTimeoutMs` | `30000`                  | Delivery lease; renewed every third of it while a delivery runs                    |
-| `WORKFLOW_REDIS_SKIP_WORKERS`          | `skipWorkers`         | off                      | `1`: this process never consumes queue messages                                    |
-| `WORKFLOW_REDIS_DEPLOYMENT_ID`         | `deploymentId`        | `redis`                  | What `getDeploymentId()` returns                                                   |
-| `WORKFLOW_LOCAL_BASE_URL`, `PORT`      | —                     | —                        | Where the queue delivers: `WORKFLOW_LOCAL_BASE_URL`, else `http://localhost:$PORT` |
-| `WORKFLOW_SPEC_VERSION`                | —                     | `10`                     | `9` or `8` to create runs at that spec version                                     |
-| `WORKFLOW_QUEUE_NAMESPACE`             | —                     | —                        | Read through `@workflow/world`, as the first-party Worlds do                       |
+| Environment variable                        | Option                      | Default                  | Purpose                                                                                                 |
+| ------------------------------------------- | --------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------- |
+| `WORKFLOW_REDIS_URL`, then `REDIS_URL`      | `url`                       | `redis://localhost:6379` | Connection URL (`rediss://` for TLS)                                                                    |
+| —                                           | `redis`                     | —                        | A caller-owned `ioredis` client. See [connection policy](#lost-redis-replies)                           |
+| `WORKFLOW_REDIS_KEY_PREFIX`                 | `keyPrefix`                 | `workflow`               | Namespace of every key. Two Worlds with different prefixes share nothing                                |
+| `WORKFLOW_REDIS_WORKER_CONCURRENCY`         | `workerConcurrency`         | `50`                     | Queue deliveries in flight per process                                                                  |
+| `WORKFLOW_REDIS_POLL_INTERVAL_MS`           | `pollIntervalMs`            | `500`                    | Fallback poll for due messages (pub/sub wakes consumers first)                                          |
+| `WORKFLOW_REDIS_VISIBILITY_TIMEOUT_MS`      | `visibilityTimeoutMs`       | `30000`                  | Delivery lease; renewed every third of it while a delivery runs                                         |
+| `WORKFLOW_REDIS_DELIVERY_TIMEOUT_MS`        | `deliveryTimeoutMs`         | `0` (none)               | Longest wait for one delivery's answer. See [delivery failures](#delivery-failures-and-parked-messages) |
+| `WORKFLOW_REDIS_DRAIN_TIMEOUT_MS`           | `drainTimeoutMs`            | `0` (cancel at once)     | How long `close()` lets active deliveries finish. See [shutdown](#shutdown-draining-and-lost-leases)    |
+| `WORKFLOW_REDIS_SKIP_WORKERS`               | `skipWorkers`               | off                      | `1`: this process never consumes queue messages                                                         |
+| `WORKFLOW_REDIS_DEPLOYMENT_ID`              | `deploymentId`              | `redis`                  | What `getDeploymentId()` returns. Recorded on each run and queued message                               |
+| `WORKFLOW_REDIS_DEPLOYMENT_ROUTING`         | `deploymentRouting`         | `shared`                 | `strict`: workers claim only their own deployment's messages. See [deployments](#deployments)           |
+| `WORKFLOW_REDIS_RECOVERY_INTERVAL_MS`       | `recoveryIntervalMs`        | `60000`                  | Period of the background recovery sweep; `0` turns it off. See [recovery](#recovery-of-lost-wakes)      |
+| `WORKFLOW_REDIS_RECOVERY_GRACE_MS`          | `recoveryGraceMs`           | `15000`                  | How old uncovered work must be before a sweep wakes its run                                             |
+| `WORKFLOW_REDIS_ENCRYPTION_SCHEDULE`        | `encryption.schedule`       | off                      | Run encryption key schedule (JSON). See [run encryption](#run-encryption)                               |
+| `WORKFLOW_REDIS_ENCRYPTION_SCHEDULE_SHA256` | `encryption.scheduleSha256` | —                        | The schedule's pinned digest                                                                            |
+| `WORKFLOW_REDIS_ENCRYPTION_KEYS`            | `encryption.keys`           | —                        | Secret ring (JSON: version id → base64). Server-side secret store only                                  |
+| `WORKFLOW_LOCAL_BASE_URL`, `PORT`           | —                           | —                        | Where the queue delivers: `WORKFLOW_LOCAL_BASE_URL`, else `http://localhost:$PORT`                      |
+| `WORKFLOW_SPEC_VERSION`                     | —                           | `10`                     | `9` or `8` to create runs at that spec version                                                          |
+| `WORKFLOW_QUEUE_NAMESPACE`                  | —                           | —                        | Read through `@workflow/world`, as the first-party Worlds do                                            |
 
 ## Capabilities
 
@@ -79,14 +88,26 @@ the defaults.
 | `hookResumeDedup`     | A repeated `resumeHook()` with the same `resumeId` returns the committed event; different contents are refused with 422                                           |
 | `hookForceClaim`      | `hook_created` with `force` takes a token over from another run, recording it on both runs' logs                                                                  |
 | `dynamicWorkflowCode` | Dynamic workflows: the run's workflow code is stored with the run and returned by `runs.get`                                                                      |
+| `deploymentAffinity`  | Declared only with `deploymentRouting: 'strict'`: each run's messages are claimed only by workers of the deployment that created it                               |
 
 `queueAuthMode` is `'loopback'`: every delivery carries a queue auth key that
 the World keeps in Redis (`<prefix>:queue-auth-key`), so the flow route
 refuses requests that do not come from a World sharing that Redis and prefix.
 
+Redis-specific additions: `listParkedMessages()` and `redriveParkedMessage()`
+([parked messages](#delivery-failures-and-parked-messages)),
+`runMaintenance()` ([maintenance](#hook-retention-and-maintenance)), and a
+third `{ responses }` argument to `registerHandler` and `registerRoute`.
+
+Zero retention (`$retention: '0'`) and `runs.deleteDataMany` are
+supported; see [data retention](#data-retention-and-pruning). The SDK has
+no capability flag for them.
+
+Run encryption keys (`getEncryptionKeyForRun`) are opt-in; see
+[run encryption](#run-encryption).
+
 Not implemented: `events.createBatch`, `queueBatch`, `invoke`,
-`experimental_hold`, `events.subscribe`, `cancelMany`, `deleteDataMany`,
-zero-retention purge, analytics, run encryption keys, deployment affinity.
+`experimental_hold`, `events.subscribe`, `cancelMany`, analytics.
 
 ## Operational requirements
 
@@ -97,11 +118,25 @@ zero-retention purge, analytics, run encryption keys, deployment affinity.
   `always`). A Redis without persistence loses every run, queued message and
   hook on restart. A restart without AOF also forgets every rate key's state,
   which briefly lets a key run faster than its limit.
-- **Replication is asynchronous.** On failover a replica can lack the most
-  recent acknowledged writes: a run's log can end up shorter than a worker
-  believes (the in-band fence then refuses that worker's next write, and the
-  run reloads), and a just-reserved rate slot can be lost (capacity is lost,
-  never over-admitted).
+- **Replication is asynchronous, so failover can lose acknowledged
+  writes.** A promoted replica can lack writes that the old primary
+  acknowledged, even with `appendfsync always` on both and after `WAIT`.
+  AOF protects a restart of the same instance, not the copy that replaces
+  it. A restore from a backup also loses every write after the backup
+  point. The lost history can include runs, events, queue messages and
+  leases, hooks and their tokens, deduplication records and receipts,
+  stream chunks, the queue auth key and rate reservations.
+- **A lost rate reservation can admit an extra call.** In a local drill a
+  stale replica, once promoted, admitted a second call under a
+  one-per-minute key 10–17 ms after the first. The in-band fence only
+  compares the history Redis still has: it refuses a worker whose log is now
+  shorter, and the run replays, but it cannot bring back what was lost.
+  Give each external effect a stable business key stored independently of
+  Redis, such as merchant, order and charge number. Enforce strict
+  external quotas at an authority that survives the same
+  failure. See [Redis recovery](docs/redis-recovery.md) for the restart,
+  restore and failover runbook and the drill
+  (`node scripts/redis-recovery.mjs --scenario all`).
 - **Keep the flow route private.** Queue auth refuses forged deliveries, but
   the app's `/.well-known/workflow/v1/flow` route should still not be exposed
   more widely than it needs to be. Every process that runs workflows must
@@ -117,6 +152,338 @@ zero-retention purge, analytics, run encryption keys, deployment affinity.
 - **Memory.** Runs, events and streams stay in Redis until deleted. Size the
   instance for the retained history and set `maxmemory-policy noeviction`:
   an evicted key is lost data.
+
+### Queue polling and upgrades
+
+Consumers start polling as soon as queue authentication succeeds. A failed
+or pending pub/sub subscription leaves polling and lease renewal running.
+The worker retries failed subscriptions with backoff and jitter. Registering
+a handler wakes an active consumer. Set `skipWorkers: true` for a producer
+that should never claim or recover messages.
+
+With a reachable HTTP target, shared workers claim from the global sorted set
+`<prefix>:q:due`. Otherwise they take turns among registered in-process
+handlers using `<prefix>:q:due:<queuePrefix>`. With no target they only
+recover expired leases. Each due message has a prefix index entry. A
+routable deployment adds two more entries, one for the build and one
+for the build and prefix together. Workers check the global score and
+message state before delivery.
+
+Older producers write only the global set. Restricted workers repair the
+prefix and deployment indexes in the background using `ZSCAN` and a
+shared cursor. The repair also routes each message by its run as stored
+now (see [Deployments](#deployments)). Each Lua repair checks at most 200
+entries. Large backlogs can take several
+poll intervals to reach older messages. Repair repeats after each pass to
+pick up writes during rolling upgrades. The global set stays current for
+rollback. No blocking migration or manual backfill is required.
+
+### Deployments
+
+Every queued message records a deployment (`dep`). For a message of a
+run, the run's stored `deploymentId` is authoritative and `dep` is only a
+cache of it. A message sent before its run is stored records only the
+deployment the message names (`runInput`, `runContext`, `hookInput` or
+the send options). With no such name it records no deployment until the
+run is stored, and never the sender's. A message without a run (a health
+check, a custom message) records the deployment it names, else the
+sender's. Workers also index each due message under
+`<prefix>:q:dd:<deployment>`, so `ZCARD <prefix>:q:dd:<deployment>` shows
+what one deployment has due or delayed right now. It does not count
+suspended, leased, gated, pending or parked work.
+
+A message is routed by its run again whenever a strict worker is about to
+claim it, whenever it becomes due (a retry, a lapsed lease, a gate's
+wake, a handoff, a redrive), and by the background
+[repair](#queue-polling-and-upgrades), which reaches delayed messages too.
+So a message sent before its run was stored under another deployment
+moves to its run's deployment, and that deployment is woken, even when no
+worker of the deployment it first named runs. Until its run is stored, a
+message that names no deployment waits in the global index, visible to
+`ZCARD <prefix>:q:due`, and no strict worker takes it.
+
+**Shared routing (default).** Workers ignore deployment when claiming messages.
+`deploymentAffinity` stays undeclared, because the default deployment ID
+`redis` identifies no build.
+
+**Strict routing.** With `deploymentRouting: 'strict'`, a worker claims
+only messages recorded for its own `deploymentId`: wakes, steps, timers,
+hook resumes and retries alike, over HTTP or in-process. The World then
+declares `deploymentAffinity`, so the runtime sends a misrouted delivery
+back to its run's deployment. Strict mode needs a `deploymentId` of 1–128
+characters from `A–Z a–z 0–9 . _ -`, other than `redis` and `latest`;
+`createWorld()` refuses anything else. A strict producer refuses, before
+writing anything, a message that names an invalid deployment or two
+different ones, or one that names a deployment other than its run's. A
+refused message can leave an expiring [receipt](#lost-redis-replies).
+Both run creation paths validate the pinned deployment before creating a
+run. When a strict claim corrects an older routing hint, the worker drops
+a conflicting step `runContext` so the SDK reads the stored run. It also
+corrects the build on a stale start payload.
+
+Strict HTTP workers serve the SDK workflow prefix for their
+`WORKFLOW_QUEUE_NAMESPACE` plus explicitly registered routes and handlers.
+Run a consumer for each required build and namespace. When a run records
+a queue namespace, the World sends its workflow wakes there even when a
+hook resume or forced claim comes from another namespace. The first
+workflow wake for an older run recovers its `queuePrefix` from its stored
+execution context before marking any work covered. For runs without
+a recorded namespace, keep the same default namespace on every producer
+and recovery worker.
+
+To turn strict routing on:
+
+1. Follow the [event writer upgrade](#hook-retention-and-maintenance)
+   below. Upgrade every producer and worker in shared mode first, so new
+   messages record `dep`. Strict workers index older messages in the
+   background [repair](#queue-polling-and-upgrades), reading each one's
+   deployment from its stored run, a bounded batch at a time. For an older
+   queued start whose run is missing, repair can use a valid immutable
+   deployment ID from `runInput`.
+2. Stop every old worker that claims without restriction, then start the
+   strict workers. Each deployment must keep at least one strict worker
+   until its runs finish: no other deployment takes its messages.
+3. Messages with no routable deployment (written under the old default
+   `redis`, or for a run that no longer exists) are never mapped to a
+   build automatically. Drain ambiguous work in the shared phase with
+   matching code before introducing any incompatible builds on that prefix.
+
+**Rolling back to shared routing.** A shared worker claims every
+message on the key prefix, whatever build its run is pinned to. Never
+start one, and never switch a strict worker to shared, on a key prefix
+where any run pinned to another build is still active. An empty
+`<prefix>:q:dd:<deployment>` does not prove that a build is drained. A
+run that waits on a hook or a long sleep has no due message. Neither has
+a run whose message is leased by a running delivery, gated behind another
+delivery, coalesced into it as a pending wake, or parked. Its next wake
+would then run on whatever build claims it. To roll back:
+
+1. Stop starting runs on the builds you are leaving. Keep at least one
+   strict worker of every pinned build running.
+2. Wait until no run of those builds is active. List
+   `runs.list({ status: ['pending', 'running'] })` and compare each run's
+   `deploymentId`. Finish, cancel or let each one end. Resolve each
+   parked message of those runs with `listParkedMessages()`: redrive it
+   while its build still runs, or cancel its run.
+3. Only then stop the strict workers and start shared workers, all
+   running one replay-compatible build.
+
+To serve an older build again without leaving strict routing, start
+strict workers with that build's `deploymentId`. Its runs' messages are
+still routed to it.
+
+Run gates and target holds stay per queue prefix, shared across
+deployments: one deployment's slow orchestrator can delay another
+deployment's run of the same workflow on the same prefix, never deliver
+it.
+
+### Recovery of lost wakes
+
+A producer can stop after it commits work and before it enqueues the wake
+for it: a run created by `start()`, a step's outcome written by a
+background handler, a hook resume, or a forced hook claim of another run.
+Each of these writes raises the run's work generation in
+`<prefix>:{<runId>}:orch`. Enqueuing an immediate orchestrator wake marks
+that generation covered in the same Lua script. Writes by the in-band
+orchestrator itself raise nothing, so a run waiting on a hook or a timer
+has no uncovered work. Only an orchestrator wake counts as coverage: a
+step message, a health check, a long wait's intermediate hop and an
+`invoke` request carry a run ID but cover nothing.
+
+An orchestrator delivery that commits `step_created` in band and dies
+before sending the step needs no recovery wake. The SDK also arms the
+earliest wait timer before committing `wait_created`. If it dies between
+those operations, the timer remains scheduled and the creator can retry
+with the same timer key. In both cases the creator's lease covers the run. The
+message is redelivered after its lease lapses, as the same message with a
+`deliveryCount` above 1. The runtime re-sends a step only on such a
+redelivery, and arms a wait's timer only from the message that created
+the wait (`creatorMessageId`). A fresh wake would do neither, so the
+sweep adds none.
+
+The recovery sweep reads the active runs (`pending` and `running`) in
+pages of 100. Each sweep saves its cursor and upper run ID with a shared
+lease in `<prefix>:q:recovery`. Newer IDs wait for the next pass, so
+steady arrivals cannot keep extending a sweep. Concurrent processes share one sweep, and a
+process that takes over a lapsed lease resumes from the cursor. For each
+run whose work is uncovered and older than `recoveryGraceMs`, the sweep
+enqueues one plain wake to the run's queue namespace and deployment. The
+comparison is atomic with the write, so concurrent sweeps add at most one
+wake per generation. Runs written before generations existed are woken
+once. Finished runs drop their generations.
+
+`start()` sweeps once, unless `skipWorkers` is set. A process whose
+consumers are running also sweeps every `recoveryIntervalMs`, skipping the
+sweep when another process finished one within that interval. Sweep
+failures are logged, not thrown. Below spec 9 the orchestrator writes all
+its events out of band, so a sweep can wake such a run once more after it
+suspends; the replay finds no new work.
+
+### Run gates and pending wakes
+
+For spec 9 and later, a run gate serializes orchestrator deliveries within
+each queue prefix. The gate keeps one pending message off the due indexes
+until a rerun or handoff covers it. If the handler instead requests a delay
+or fails, the wake becomes due immediately and the original message keeps
+its retry deadline. A worker that stops or loses its lease leaves the gate
+and pending wake with the original message for redelivery.
+
+Messages that carry their own input wait in FIFO order. Each release
+reserves one successor. When another message is waiting, the owner yields
+after one successful rerun so fresh wakes cannot keep it ahead forever.
+Without waiters the existing limit of 32 reruns per hold still applies.
+Workers check up to 16 residual gate queues per claim, including after a
+restart. The sorted set `<prefix>:q:drains` tracks unfinished transfers.
+
+**Upgrade consumers together.** Stop the older workers before starting
+the new ones. Queue-only producers can keep enqueuing. All event writers
+must follow the [maintenance upgrade](#hook-retention-and-maintenance).
+A new worker can recover a count-only gate left by an old worker using
+only the run identity, spec version and any saved resume metadata.
+
+Old workers cannot preserve the new pending messages. Before downgrading,
+pause producers and let the new workers finish all gate transfers. Check that
+`ZCARD <prefix>:q:drains` is zero and use `SCAN` with
+`MATCH <prefix>:q:gate:*` to confirm no gate or waiting list remains
+before switching consumers.
+
+### Delivery failures and parked messages
+
+A regular delivery expects exactly `{"ok":true}` or `{"timeoutSeconds":n}`.
+The delay must fit a safe integer timestamp in milliseconds. A `null`
+delay requests 900 seconds. An `invoke` message expects `{"result":...}`
+or `{}` for an undefined result. The default strict policy rejects all
+other 2xx answers, including HTML, empty, truncated or oversized (over
+1 MiB) bodies and envelopes with extra fields. Such an
+answer usually means that another server owns the port or that a proxy
+answered. The handler may still have run, so the outcome is uncertain.
+
+| Outcome                                 | Counted (`attempt`) | Budget                               | Reason code          |
+| --------------------------------------- | ------------------- | ------------------------------------ | -------------------- |
+| Handler failed (non-2xx, not a refusal) | yes                 | 256 attempts                         | `http_error`         |
+| Invalid 2xx answer                      | yes                 | 256 attempts; pauses the target      | `malformed_response` |
+| Connection broke after the request left | yes                 | 256 attempts                         | `transport`          |
+| Answer body cut off                     | yes                 | 256 attempts                         | `interrupted`        |
+| `deliveryTimeoutMs` passed              | yes                 | 256 attempts                         | `deadline`           |
+| Spec 9+ handoff (0 seconds)             | no                  | 10,000 handoffs, then counted        | —                    |
+| `{ timeoutSeconds }` reschedule         | yes                 | 256 attempts                         | `rescheduled`        |
+| Refused, then the key in Redis changed  | no                  | 16 immediate retries per delivery    | —                    |
+| Refused with an unchanged key           | no                  | 5 refusals; pauses the target        | `auth_refused`       |
+| Never connected (refused, DNS, no URL)  | no                  | 64 failures                          | `unreachable`        |
+| `close()` cancelled it (past any drain) | yes                 | released without a failure increment | —                    |
+
+Retries use the existing backoff: 5 seconds for 32 failures, then doubling
+to 1 minute. When a budget runs out, the message is **parked**, not deleted.
+For a spec 9 or later step message (one with a `stepId`), the World parks
+only after `QUEUE_MIN_STEP_REDELIVERY_SPAN_MS` (1 hour) since its first
+delivery, because the runtime fails such a step only after that span.
+Until then it keeps retrying for every reason, including refusals. The
+counting rules above still apply. An exhausted step waits at least 1 minute
+between them, even after a `{ timeoutSeconds: 0 }` answer. Every other
+message, including spec 9 orchestrator messages, parks when a budget runs
+out.
+
+The answer deadline is off by default because one delivery runs inline steps
+before it answers. When you set `deliveryTimeoutMs`, a delivery that runs
+longer is cut off and retried as a counted failure. The handler may still
+be running. The deadline applies while `close()` drains too. Both
+`deliveryTimeoutMs` and `drainTimeoutMs` accept whole milliseconds from
+0 through 2,147,483,647. Invalid values fail configuration.
+
+**Paused targets.** A refusal with the key that Redis holds, or an invalid
+2xx answer, pauses that queue prefix's target for every process. A pause
+lasts 5 seconds, doubles up to 5 minutes, and is stored in
+`<prefix>:q:hold:<queuePrefix>`. The key expires 10 minutes after the
+pause ends. The prefix's messages stay due but wait. When the pause ends,
+the first message that a claim actually takes probes the target. A message
+held back by its run gate does not use the probe. The probe is tied to that
+delivery's lease, and the heartbeat renews the pause with the lease, so a
+slow probe stays the only delivery to the target for as long as it runs.
+If the probe's lease is lost (process crash or `close()`), the next claim
+takes a new probe. The other messages recheck every second. A valid answer,
+or a non-2xx answer that is not a refusal, ends the pause, but only from a
+delivery claimed after the pause began. A late answer from a delivery sent
+before the pause cannot end it. Other prefixes keep running. A sanitized `queue target paused` error is
+logged at most once a minute per prefix.
+
+**What a parked message keeps.** A parked message keeps its ID, body,
+caller headers, idempotency key, timings, counters, reason and generation.
+It is never claimed or expired, and it does not hold a lease or a due-index
+entry. The World never stores the queue auth key with a message. Parking
+releases the run gate like a retry: a wake queued meanwhile is delivered.
+The SDK step key stays owned by the parked message, even after 24 hours.
+A resend of that step is deduplicated against the parked message. Each
+parking logs `queue message parked` with the reason and the parked count.
+Each worker start warns when parked messages exist. Logs and listings
+never include response bodies, payloads, headers, URLs or the auth key.
+They include only names, IDs, counts, error names and codes.
+
+**Recovering parked messages.** Use the World object in trusted code,
+such as a script or an admin job behind your own authorization. Do not
+expose these methods to request input. No HTTP endpoint is provided.
+
+```ts
+const world = createWorld();
+let cursor: string | undefined;
+do {
+  const page = await world.listParkedMessages({ cursor, limit: 100 });
+  for (const parked of page.messages) {
+    // messageId, queueName, runId, reason, lastError, generation,
+    // attempts, failures, authRefusals, connectFailures, parkedAt, ...
+  }
+  cursor = page.nextCursor;
+} while (cursor);
+
+await world.redriveParkedMessage({ messageId, generation });
+```
+
+1. Fix the target. Use the same Redis and `WORKFLOW_REDIS_KEY_PREFIX` for
+   `auth_refused`. Check the base URL and port owner for
+   `malformed_response` and `unreachable`. Fix the failing step for
+   `http_error`.
+2. Verify uncertain effects. A message with `transport`, `interrupted`,
+   `deadline` or `malformed_response` failures may have run its step.
+   Inspect the run with `runId` and the external system before you redrive.
+   A redrive can repeat an external effect, so use idempotency keys.
+3. Redrive with the listed `generation`. Redrive is atomic and returns one
+   status. The first call returns `redriven`. Repeats and concurrent calls
+   for the same generation return `already-redriven` while the message
+   still exists and has not been parked again. After acknowledgement the
+   record is gone and the result is `not-found`. If a redrive returns
+   `REDIS_WRITE_OUTCOME_UNKNOWN`, repeat it with the same generation.
+   A `not-found` result cannot confirm whether the first redrive ran.
+   Check the run and external effects before taking further action.
+   A generation older than the current parking returns `stale`.
+   The run check applies to every message of a
+   run, including step messages, of any spec version. If the run is
+   `completed`, `failed` or `cancelled`, or the run does not exist, the
+   result is `ineligible`. A start message is the exception: its run may
+   not exist yet. A message without a run is not checked. All of these
+   checks run before any write. When another message holds the idempotency
+   key, the result is `conflict`. Redrive keeps
+   all counters and starts new budgets. It also restarts the minimum span
+   and ends the target pause. The next delivery is counted above all earlier
+   deliveries, so the runtime's delivery cap can fail a step whose
+   log shows no progress.
+
+A message for a run that has finished or no longer exists stays parked.
+Listings show its `runId`. Nothing redrives or expires parked messages
+automatically. Rows parked by the first version of this feature have no
+recorded `runId`. Redrive reads their run from the body, and listings show
+the run only for gated orchestrator messages.
+
+**Upgrades and downgrades.** Queue-only producers from earlier versions
+can keep sending. Upgrade [event writers](#hook-retention-and-maintenance)
+together. Older workers drop exhausted messages
+instead of parking them, and they acknowledge invalid 2xx answers. Upgrade
+every consumer together. Before a downgrade, redrive or resolve all parked
+messages, confirm that `ZCARD <prefix>:q:parked` is zero, and let paused
+targets recover. Older versions never list, deliver or delete parked
+messages, which would keep their idempotency keys forever. Registered
+targets that intentionally answer with custom bodies must opt in with
+`registerRoute(prefix, path, { responses: 'lenient' })` or
+`registerHandler(prefix, handler, { responses: 'lenient' })`. The SDK's
+flow route is always strict.
 
 ### Lost Redis replies
 
@@ -160,6 +527,559 @@ prefixes and allow for expiry overhead, replication and persistence.
 Upgrade all producers and workers. Older clients can still replay pending
 writes. No existing queued data needs migration. These protections depend
 on Redis retaining the receipt and its corresponding write together.
+
+### Shutdown, draining and lost leases
+
+The library installs no signal handlers. Call `world.close()` from your
+host's shutdown hook, for example on `SIGTERM`. Repeated and concurrent
+calls share one shutdown.
+
+1. `close()` first stops claiming, the recovery sweep and
+   [maintenance](#hook-retention-and-maintenance), all at once. Polls,
+   wakes, index repair and subscription retries stop. A claim that Redis
+   answers afterwards is given back at once. A sweep sends no more wakes,
+   even for a page it is still reading; the next sweep repeats that page.
+   Maintenance starts no further page and resumes from Redis later.
+2. With `drainTimeoutMs` (or `WORKFLOW_REDIS_DRAIN_TIMEOUT_MS`) above zero,
+   active deliveries keep running for up to that long. Their leases are
+   still renewed, and their answers settle as usual: acknowledged,
+   retried, handed off or parked. Runs and streams stay usable meanwhile.
+3. At the drain deadline, or at once with the default `0`, the worker
+   aborts each remaining request and releases its message for redelivery.
+   The cancelled delivery keeps its attempt and delivery counts. Both
+   advance on the next claim. Cancellation does not increment the failure
+   counter. A settle script already in flight can finish.
+4. Releases, settles in flight, accepted stream writes and the World's own
+   connections then share **one visibility timeout**. Whatever Redis has
+   not answered by then is abandoned and its connection dropped. Those
+   leases lapse and other workers redeliver the messages. A connection
+   passed in as `redis` is never closed.
+
+So `close()` returns within `drainTimeoutMs + visibilityTimeoutMs` plus
+scheduling delay. Give the host at least that much termination grace
+(Kubernetes `terminationGracePeriodSeconds`, for example) and route no new
+HTTP deliveries to the instance once it starts closing. Set
+`drainTimeoutMs` to the longest delivery you want a rolling restart to
+finish. Setting it back to `0` restores immediate cancellation.
+
+**Cancellation is cooperative.** Aborting a request does not stop a
+handler that ignores its signal, nor any side effect it already started.
+A handler that is still running when its message is redelivered can
+overlap its successor. Make steps idempotent with application keys; queue
+delivery is at least once.
+
+**Lease ownership.** A worker treats a lease as lost when Redis reports
+that another claim holds it, or when no renewal was confirmed in time. The
+worker counts the lease from when it sent the claim or the last confirmed
+renewal. This holds even after a stalled event loop or late Redis replies.
+The worker then aborts only that claim's request and stops renewing it. It
+also drops the claim's answer: nothing is acknowledged, retried or given
+back for it. A sanitized warning names the queue, the message ID and
+`reason: lease_lost` or `lease_overdue`. Frequent warnings mean that a
+delivery or the event loop stalls longer than the visibility timeout.
+Raise `visibilityTimeoutMs` or find the stall. The message is delivered
+again once its lease lapses, so work the cancelled delivery did may
+repeat.
+
+### Hook retention and maintenance
+
+A run's waits and hooks stop counting the moment it finishes. A write
+to one of its waits answers not found. A hook whose token is not retained
+becomes unreadable, its token can be claimed by another run, and a resume
+or disposal answers as for a deleted hook. A retained hook stays readable
+and keeps its token until `tokenRetentionUntil` (at most 30 days) passes,
+judged by the World clock, the calling process's `Date.now()`. Then it
+is released the same way. A running run keeps its hooks and tokens
+whatever their retention says.
+
+Deleting what was released is bookkeeping, and it runs in bounded pieces
+so that no single Lua script holds Redis for long:
+
+- **At the finish.** The finishing write releases at most 100 waits and
+  hooks itself. It queues the rest in `<prefix>:run-cleanup`, with the
+  run's progress in `<prefix>:{runId}:cleanup`. It indexes each retained
+  hook by its retention end in `<prefix>:hook-expiry`.
+- **Maintenance.** Every consuming process (workers enabled) runs turns of
+  at most 8 scripts, each examining at most 200 items. It continues queued
+  releases, deletes retained hooks whose retention ended, backfills
+  hooks that no index covers and removes the payload copies of runs whose
+  data expired (task `purge`, see
+  [data retention](#data-retention-and-pruning)). It repeats every 50 ms while work remains,
+  else every 10 seconds. Each script checks the run and the hook again
+  before it deletes anything. It removes a token or a hook ID's owner only
+  while they still name that hook, so a later owner is never touched.
+  Progress lives in Redis, so several processes can run maintenance at
+  once, and a process that stops between pages is simply resumed by the
+  next.
+- **Workers disabled everywhere.** Nothing runs maintenance on its own.
+  Call `world.runMaintenance()` periodically, for example from a scheduled
+  job, until it returns `status: 'idle'`. Each call is one bounded turn
+  that returns its pages (`task`, `examined`, `removed`). `'more'` means
+  work remains, and `'stopped'` means the World is closing.
+- **Backfill.** Hooks written by earlier versions have no expiry index.
+  Maintenance walks `<prefix>:hooks` in pages of 200 from a stored cursor
+  (`<prefix>:hook-backfill`). It deletes released hooks of finished runs
+  and indexes retained ones. Each completed pass rests for 24 hours.
+
+**Coordinate every event writer when upgrading.** Pause and drain all
+processes that can write events on the prefix, including web servers,
+hook endpoints and producers with `skipWorkers: true`. Upgrade them together
+before resuming writes. Older writers can append a wait completion or a
+hook disposal after a run has ended while cleanup is pending. Before
+rolling back, stop writes again and use the current version's
+`runMaintenance()` until `ZCARD <prefix>:run-cleanup` is zero. Keep the
+older writers offline until that check passes.
+
+`hooks.list` examines at most 500 hook IDs per Redis script. It yields
+between scripts until it finds a visible next row or reaches the end.
+This keeps the dashboard navigable even across thousands of expired
+entries. Listing a sparse index may still require many round trips until
+maintenance catches up. The public cursor is the last returned hook ID.
+
+In a local fixture, 100 finished runs each retained 100 hooks, 10,000 in
+all, and the clock was then moved past every retention. Before this
+change, listing one hook took one script of 51–60 ms that returned
+nothing, and all 10,000 entries stayed indexed. The same lookup now
+took 62–93 ms across 20 bounded batches, with no script over 8.1 ms.
+Maintenance deleted every entry in 60 pages in 145–152 ms. A subsequent
+list took 0.8–1.2 ms. Finishing one run with 10,000 open waits and 10,000
+hooks took a single 112–118 ms script before. The finish now took under
+2 ms, followed by 134 maintenance pages with no script over 3.4 ms.
+A delivery held under a 300 ms lease during the large finish and cleanup
+was acknowledged once with either version. These
+samples come from Redis 7.0.15 and 8.2.3 in Docker on one laptop.
+
+### Stream ownership and checked reads
+
+`world.streams` is the SDK's contract: a stream is addressed by its global
+name, and the run id only registers the name for `list(runId)`. These
+methods are **trusted**. Any run id can read any name, and two runs can write
+the same name. Keep them inside SDK code and never pass them a name that a
+caller controls.
+
+To read a run's streams for a user, authorize the run in your host first.
+Then use `world.checkedStreams`. It takes the authorized run id and an
+optional namespace, never a stream name. Checked calls reject empty run IDs,
+unpaired surrogates and the Unicode replacement character because distinct
+malformed IDs can encode to identical bytes in Redis. It derives the name the way the
+SDK's `getWritable({ namespace })` does, and exports that as
+`userStreamName(runId, namespace)`. Each read checks ownership in the same
+Redis script that reads the bytes:
+
+```ts
+import { createWorld, isStreamAccessDenied } from 'better-world-redis';
+
+const world = createWorld();
+
+// `runId` comes from your own authorization check, never from the request.
+export async function readRunOutput(runId: string, namespace?: string) {
+  try {
+    return await world.checkedStreams.get(runId, {
+      namespace,
+      startIndex: -50,
+    });
+  } catch (error) {
+    if (isStreamAccessDenied(error)) return null; // answer 404
+    throw error;
+  }
+}
+```
+
+`checkedStreams` offers `get` (live, negative `startIndex` allowed),
+`getChunks` (cursor pages), `getInfo`, `list` (the run's own namespaces) and
+`write`, `writeMulti` and `close`. A denial is a `WorkflowWorldError` with code
+`STREAM_ACCESS_DENIED` (403) for reads or `STREAM_OWNERSHIP_CONFLICT` (409)
+for writes. Its `reason` is for logs and should not be forwarded to users.
+System streams, such as abort signals, `strm_…` stream values and health
+checks, have no checked path. They stay internal to SDK code.
+
+Each stream's meta hash (`<prefix>:stream:{name}:meta`) records ownership
+next to `done` and `runId`:
+
+| Fields                             | State                                 | Checked read                              |
+| ---------------------------------- | ------------------------------------- | ----------------------------------------- |
+| no `access`, no data               | absent                                | Empty open stream; a live reader waits    |
+| `access=exclusive`, `owner`, `len` | exclusive                             | Allowed for `owner` only                  |
+| `access=shared`                    | shared                                | Refused                                   |
+| `done`/`runId` but no `access`     | unknown (written before this version) | Refused                                   |
+| `pinned=1`                         | protected                             | As exclusive, and other runs cannot write |
+
+- The first write or close of a new name records its run id as `owner`.
+- A raw write from another run id marks the name `shared`. The name stays
+  shared permanently, and the SDK write still succeeds.
+- The first successful checked read pins the owner in the same script as
+  the read, before any byte is returned. After the pin, writes and closes
+  from any other run id are refused before anything changes. A checked
+  write also pins the name.
+- A pending checked reader waits for the first writer. It rechecks on
+  every wake and fails when another run wrote first.
+- The ownership check uses the resolved run id. A write whose run id is a
+  promise is checked once the promise resolves.
+- A marker that this version does not know, such as one written by a newer
+  version, refuses both reads and writes.
+
+`world.streamOwnership(name)` reports `absent`, `exclusive`, `shared`,
+`unknown` or `unsupported`, with `owner` and `pinned`. It is trusted and
+accepts any name, so use it for operators and cleanup only. To find ambiguous
+legacy entries, scan `<prefix>:stream:{*}:meta` and look for hashes without
+`access`. Leave those streams refused to checked readers. Grant access only
+after you establish ownership out of band, for example by copying the bytes
+into a new stream with a checked write. The unknown stream keeps the run's
+canonical name, so the copy has to go to another namespace of that run. The World never upgrades unknown
+streams on its own.
+
+**Rollout.** Versions before this one ignore the markers. They can append to
+a pinned name. A checked read notices such an append, because `len` or
+`runId` disagrees, and refuses the name as shared. The bytes are still
+stored, though. A stream that both versions wrote during the rollout, even
+under one run id, is shared for good, so the streams of runs in flight
+during the rollout stay refused to checked readers. Upgrade every process that writes streams on a prefix
+before you serve checked reads from it. Keep older writers off that prefix
+afterwards. Downgrading removes `checkedStreams`, so a downgraded reader can
+only use the trusted raw path. Do not downgrade a process that serves user
+reads. Bytes that were already delivered cannot be recalled.
+
+### Data retention and pruning
+
+A run started with the attribute `$retention: '0'` (the SDK's
+`experimental_retention: 0`) keeps its payloads only while it runs. Only
+the literal `'0'` counts (`readRunRetention` from `@workflow/world`). A
+missing, malformed or unsupported value, such as `'1d'`, keeps the default
+retention, and an unsupported value is logged once. The policy is fixed
+when the run is created (the run hash field `retention`). A later
+`$retention` change that would reverse it is refused with 409
+`RETENTION_FIXED`.
+
+**At the finish.** The script that commits `run_completed`, `run_failed` or
+`run_cancelled` also expires the run's payloads, in the same atomic step:
+
+- It stores the status but not the output or error, and stamps `expiredAt`.
+- It deletes the run's input, output, error, execution context and dynamic
+  workflow code, and its snapshot.
+- It queues physical cleanup in `<prefix>:run-purge`.
+
+From that write on, every read path returns the metadata only. This covers
+`runs.get`, `list` and `getMany`, `events.get` and `list` (each event keeps
+its type, ids and timestamps), steps, hook metadata, streams (closed and
+empty) and snapshots (none). `runs.get` returns `expiredAt`, so the SDK
+answers `RunExpiredError` for the run's result. Expiry is never undone, and
+multi-call responses check expiry after fetching their payloads. A live
+reader of a zero-retention stream checks each chunk on demand, and so does
+a reader of a stream whose run is not created yet, because that run may
+still declare zero retention. A read already served by Redis can still
+arrive after the finish. A reader of a run with default retention fetches
+ahead while the run is running, up to 1,000 chunks or 512 KiB. If that run
+then finishes and its data is deleted on request before the consumer has
+taken that batch, the reader still hands the batch out. It holds nothing
+fetched after the run finished. Writes that
+arrive later store no payload.
+
+- A late `step_completed` or `step_failed` records the step's status only.
+- A late stream write is dropped, and a late snapshot is not saved.
+- A message enqueued for the run is not written, and a queued one is
+  deleted when it is claimed instead of being delivered.
+
+**Physical cleanup.** Maintenance then removes the stored copies in bounded
+pages targeting 200 items each. Redis scan counts are hints. Progress is
+kept in `<prefix>:{runId}:purge` so another worker can continue. Cleanup
+visits the following records in order.
+
+1. Step input, output and error.
+2. Hook metadata.
+3. Hook resume digests.
+4. The run's queue messages (`<prefix>:{runId}:msgs`), including gated and
+   parked ones.
+5. Its streams.
+6. The event payload hash.
+
+The first cleanup on a prefix also rebuilds missing indexes for older
+queue messages and hook resumes before step 3. Grant `SCAN` on the primary.
+This one-time pass filters by prefix but scans the whole database in pages.
+Workers share the cursor in `<prefix>:purge-backfill`. On a large database
+a deletion may return `deletion_in_progress` while this runs. Upgrade all
+writers before the first cleanup so new records always have index entries.
+
+A handler with a live lease already has the body. Its next heartbeat or
+settlement discards the message and releases its gate without another
+delivery. If the handler disappears, cleanup checks again after five seconds
+and removes the message once its lease lapses. Queue receipts keep only
+digests and short replies.
+
+**What stays.** The run, step, event and hook records with their ids,
+statuses, timestamps and attributes. A retained hook keeps its token until
+`tokenRetentionUntil`, so it still excludes other claimants. A hook resume
+keeps its decision but loses its digest, so a repeated `resumeHook()` with
+the same `resumeId` returns the committed event.
+
+**Streams need an exclusive owner.** Cleanup deletes a stream's bytes only
+when [`stream_ownership`](#stream-ownership-and-checked-reads) reports the
+name `exclusive` to the run, checked in the same script as the delete. A
+shared, unknown or unsupported name is kept whole and the run's cleanup is
+flagged `unresolved`. To keep that case from arising, a zero-retention run
+must own its streams from the start:
+
+- Its creation (direct or resilient `run_started`) is refused with 409
+  `RETENTION_OWNERSHIP_UNPROVEN`, before anything is written, when its
+  default stream or any name written under its id before creation is not
+  absent or its own. More than 256 such names also refuses it.
+- An absent default name is reserved, empty, in the same script. Its names
+  are pinned, so writes from any other run id are refused from then on.
+- Its own later writes to a name that is not absent or its own are refused
+  (`STREAM_OWNERSHIP_CONFLICT`). Because of the reservation,
+  `streams.list(runId)` of such a run includes its default stream even
+  before the first write.
+
+**Deleting on request.** `world.runs.deleteDataMany({ runIds })` takes 1–100
+unique ids and answers in request order with a summary:
+
+| Outcome           | When                                                                                                   |
+| ----------------- | ------------------------------------------------------------------------------------------------------ |
+| `deleted`         | This request's deletion completed. Reported once; later calls answer `already_deleted`                 |
+| `already_deleted` | The data was gone already: zero retention, or an earlier deletion                                      |
+| `skipped`         | The run has not finished (`reason: 'run_not_terminal'`, `status`); nothing changed. Cancel it first    |
+| `not_created`     | A start candidate cancelled before its run existed; what it wrote under its id is deleted              |
+| `not_found`       | No such run                                                                                            |
+| `failed`          | `deletion_in_progress` (retryable): work remains, its progress is stored, and maintenance continues it |
+|                   | `stream_ownership_unproven` (not retryable): a stream of the run is not provably its own; see below    |
+|                   | `internal_error` (retryable): Redis or a script failed                                                 |
+
+Before it expires anything, a deletion checks every stream name registered
+under the run and pins the exclusive ones. If any name is shared, unknown
+or unsupported, it answers `failed` with `stream_ownership_unproven` and
+the run keeps all its data. Resolve such names out of band (see
+[stream ownership](#stream-ownership-and-checked-reads)), then retry.
+Every stream written by a version before stream ownership is `unknown`, so
+a run from such a version that wrote a stream is refused this way. Once you
+have established that a name holds only that run's bytes, remove
+`<prefix>:stream:{<name>}:meta` and `<prefix>:stream:{<name>}:chunks`; the
+retry then deletes the run's data. A cleanup already flagged `unresolved`
+is looked at again on every request and completes once the kept name is
+gone. Each
+request spends at most 16 bounded scripts on a run. Then it answers
+`deletion_in_progress`, and maintenance or the next request finishes the
+work.
+
+**Operator pruning.** `scripts/prune.mjs` lists, and with `--apply`
+deletes, the payloads of finished runs on one prefix. It needs `dist/`
+(`pnpm build`) and reads `WORKFLOW_REDIS_URL` or `--url`:
+
+```sh
+# Dry run (the default): counts by state, no writes.
+node scripts/prune.mjs --prefix workflow --before 2026-01-01T00:00:00Z
+# Delete the payloads of runs finished before the cutoff.
+node scripts/prune.mjs --prefix workflow --before 2026-01-01T00:00:00Z --apply
+```
+
+`--prefix` is always required, and `--apply` also requires `--before`.
+Use a UTC date (`YYYY-MM-DD`) or an ISO timestamp with seconds and an
+explicit time zone, such as `2026-01-01T00:00:00Z`.
+`--limit` bounds the runs examined per invocation (default 1,000), and the
+JSON output's `nextCursor` continues with `--cursor`. The output holds
+counts and the cursor, never payloads. It counts `legacyZeroRetention`
+runs: runs that asked for `$retention: '0'` before this version, whose data
+was kept. Pruning them with a cutoff is the migration step, and nothing
+deletes historical data on upgrade. A run from an earlier version that
+wrote a stream fails with `stream_ownership_unproven` until that stream is
+resolved as described under "Deleting on request"; a run without streams
+prunes directly. The exit code is 1 when a deletion
+failed. Run it again, or look for `unresolved` runs.
+
+**Upgrade order.** Earlier versions ignore `$retention` and the expiry
+marker:
+
+- An older reader can return payloads until physical cleanup finishes.
+  An older writer can append to a pinned stream, leaving it `unresolved`.
+- An older event writer creates zero-retention runs that keep their data.
+- An older worker delivers messages the purge has not reached.
+- A message an older producer enqueues after the prefix's first purge is
+  not registered under its run until an upgraded worker claims it. If the
+  run's data is deleted before that, the deletion can answer `deleted`
+  while the message's body is still stored. The body is discarded, unread,
+  when the message comes due. A hook resume recorded by an older writer in
+  that window keeps its dedupe digest, which is a hash and not the payload.
+
+Upgrade every process on the prefix, including producers with
+`skipWorkers: true`, before relying on zero retention. Do not downgrade
+afterwards: an older version would accept writes and deliveries for
+expired runs, and its unguarded paths would serve whatever cleanup has not
+removed yet.
+
+**Backups and replicas.** Deletion removes keys from the live dataset and
+nothing else. The primary's own AOF holds the deleted bytes until its next
+rewrite, and its RDB file until the next save. Freed memory is not zeroed.
+A replica holds them until it has applied the deletion, and one that is cut
+off keeps them. `MONITOR` and `SLOWLOG` capture script arguments, which
+include payloads, while they are written. RDB and AOF backups still hold
+the bytes until they age out. Restoring a backup from before a deletion restores the payloads
+too. Test restores before you point readers at them. `expiredAt` and the
+cleanup's `doneAt` record logical expiry and physical cleanup separately.
+
+### Run encryption
+
+Off by default. When it is configured, the World gives the Workflow SDK one
+32-byte key per run (`getEncryptionKeyForRun`, both overloads). The SDK
+then encrypts and authenticates the payloads it serializes with
+AES-256-GCM, and Redis stores ciphertext. The World does not encrypt
+anything itself, and the key and its secrets are never written to Redis.
+
+**What is encrypted.** The fields the SDK serializes: workflow input and
+return value, step input and output, hook metadata and hook payloads,
+stream chunks, and run errors. The test suite starts real runs on two
+World processes and searches Redis for unique markers in each of these
+fields. It finds none for encrypted runs and finds all of them for
+plaintext runs.
+
+**What stays readable.** Everything the World needs to route and order
+work: run, step, event, hook, stream and message ids, workflow and step
+names, statuses, timestamps, deployment ids, attributes (including
+`$retention`), hook tokens, stream names, queue message bodies, event types
+and correlation ids, error codes, the run's `executionContext` (trace
+context and SDK feature flags), snapshot metadata, the run's public key,
+and the size and timing of every payload. Everything a process without the
+key provider writes is plaintext too. Encryption is not access control. Every process that holds the
+ring can read every run.
+
+**Configuration.** Pass `encryption` to `createWorld()`, or set all three
+`WORKFLOW_REDIS_ENCRYPTION_*` variables. The SDK creates its own World by
+calling this package's `createWorld()` without arguments, so an app that
+lets the SDK load the World (`WORKFLOW_TARGET_WORLD`) must use the
+variables. The `encryption` option reaches only a World you construct and
+hand to the SDK yourself. If only some of the variables are set, or one is
+set but blank, the World refuses to start: an empty value is what a failed
+secret lookup produces, so it never means "off". Leave all three unset only
+on a prefix that never had encrypted runs. Once encrypted runs exist there
+is no off switch: a process without the settings is one of the
+incompatible processes described below. Startup errors name key
+versions and digests, never a secret, and never a field name the schedule
+or `keys` should not have, because a misplaced secret would be printed.
+
+- `schedule`: the key schedule. It is not secret. It has a `domain`, which
+  is bound into every key and must never change, an `activationAt`, and the
+  ordered `versions`. Each version has an `id`, an `effectiveAt`, a `check`,
+  and an optional `retired`.
+- `scheduleSha256`: `runKeyScheduleSha256(schedule)`. Pin it with the
+  deployment configuration, not next to the schedule source. A schedule
+  with an entry dropped, moved or changed does not match it.
+- `keys`: the secret ring, mapping each version id that is not retired to
+  at least 32 random bytes (raw or standard base64). It must have one entry
+  per such version and no other entries. Each secret must match its
+  version's `check`.
+
+`createWorld()` validates all of this. It throws `RunEncryptionError`
+(`ENCRYPTION_CONFIG_INVALID`) for a malformed schedule, a duplicate or
+unordered version, a digest mismatch, or a missing, extra, reused, short
+or wrong secret. The SDK's world loader replaces that error with a generic
+"Invalid target world module", so the World also logs the reason to
+stderr. Messages name versions, run ids and digests, never key material.
+
+To create a schedule, generate each secret in your secret manager and
+compute its check and the digest with the exported helpers:
+
+```ts
+import { runKeyCheck, runKeyScheduleSha256 } from 'better-world-redis';
+
+// `secret` comes from your secret manager; never from source or Redis.
+const schedule = {
+  format: 'better-world-redis/run-key-schedule@1',
+  domain: 'my-app-production',
+  activationAt: '2027-02-01T00:00:00Z',
+  versions: [
+    {
+      id: 'k2027a',
+      effectiveAt: '2027-02-01T00:00:00Z',
+      check: runKeyCheck(secret, {
+        domain: 'my-app-production',
+        version: 'k2027a',
+      }),
+    },
+  ],
+};
+const scheduleSha256 = runKeyScheduleSha256(schedule);
+```
+
+**How a key is selected.** Only the run id and the schedule decide. Wall
+time, the deployment and the call site do not. `start()` mints the run id
+as `wrun_` and a ULID, and the ULID encodes the run's creation time:
+
+- A run created before `activationAt` has no key. It is a plaintext run.
+- A later run uses the last version whose `effectiveAt` is not after its
+  creation time.
+- Its key is `HKDF-SHA-256(IKM = the version's secret, salt =
+  "better-world-redis/run-key/v1", info = "better-world-redis/run-key/v1"
+  0x00 "run" 0x00 domain 0x00 version 0x00 runId, L = 32)`, with every
+  string in UTF-8. A version's `check` is the same construction with
+  `"key-check"` in place of `"run"`, the run id left out, and `L = 16`.
+
+So every process resolves the same key before the run exists, during
+replay and from a stream reader. A run id that is not `wrun_` followed by
+an uppercase ULID is refused (`ENCRYPTION_RUN_ID_INVALID`), never treated as
+plaintext. A run whose version is retired is refused too
+(`ENCRYPTION_KEY_RETIRED`).
+
+**Activation.**
+
+1. Choose an `activationAt` far enough ahead to cover the whole deploy
+   plus the largest clock skew between processes.
+2. Deploy the key-aware build with the schedule, the digest and the
+   complete ring to every process on the prefix before that time. This
+   includes producers with `skipWorkers: true`, CLIs and observability
+   readers.
+3. Make sure no other build still runs on the prefix. The next paragraph
+   explains why.
+
+Runs created before activation stay plaintext and keep replaying
+normally. The SDK reads plaintext payloads with a key present.
+
+**Incompatible processes.** Reject them before cutover. The World cannot
+protect against them:
+
+- A build without the key provider runs an encrypted run's first delivery
+  without a key. The SDK fails the run (`run_failed`,
+  `RuntimeDecryptionError`) instead of continuing in plaintext.
+- A build without the key provider that starts runs stores their input in
+  plaintext.
+- A process whose schedule lacks the newest version selects the previous
+  one. It fails the run and stores the run's error under the wrong key, so
+  the error can no longer be read.
+
+The suite covers the first case. The last one was seen in a development
+run. In every case the run stays failed after the process is replaced.
+Only runs that the process never touched recover.
+
+**Rotation.** Add a version with a future `effectiveAt`, its `check` and
+its secret. Recompute the digest, and roll the new schedule, digest and
+ring out to every process before that time. A process that is still on
+the old schedule at that time creates the third case above. Keep every
+earlier version.
+
+**Retirement.** Remove a version only after every run that uses it, its
+retained data and every backup that holds that data have expired or been
+deleted. Then mark it `retired: true`, remove its secret, and roll out the
+new digest. The newest version cannot be retired. After maintenance has
+purged a [zero-retention](#data-retention-and-pruning) run, it needs no key:
+its result reads as `RunExpiredError` even with its version retired.
+Retained runs of a retired version fail with `ENCRYPTION_KEY_RETIRED`.
+
+**Rollback.** Roll back only to a key-aware build that has the same
+schedule and every version that is still needed. Never roll back to a
+build without the key provider after activation.
+
+**Clock skew.** A run's version comes from the clock of the process that
+started it. A process whose clock is slow can create plaintext runs just
+after activation, or runs on the previous version just after a rotation.
+Every process still agrees on that choice, so such runs stay readable.
+Keep clocks synchronized and leave a margin around each boundary.
+
+**Secrets, loss and recovery.** Keep the ring in a server-side secret
+store, and pass it through the environment or the `encryption` option
+only. The World holds the secrets in memory and never writes them to
+Redis, to its configuration, to errors or to logs. If a version's secret
+is lost, every retained run of that version, in Redis and in every
+backup, cannot be read again. Include the ring in restore drills: a
+restored backup needs every version its runs use. Encryption does not
+shorten retention. Backups still hold ciphertext until they age out.
+Review the SDK's serialization after each upgrade, because the encrypted
+fields are the SDK's choice.
 
 ## Performance
 
@@ -215,6 +1135,28 @@ disposable `redis:7-alpine` container with Testcontainers (Docker required).
 Each test file uses a key prefix of its own. It runs upstream's
 `inBandFenceConformance`, `atomicStartHookConformance` and the
 `@workflow/world-testing` suite at spec 8, 9 and 10.
+
+Set `WORKFLOW_REDIS_EXPECT_VERSION` to make the run fail unless the server's
+`redis_version` is that version or starts with it (`7.0` matches `7.0.15`).
+CI (`.github/workflows/ci.yml`) runs lint, typecheck, build and the full suite
+once per Redis line in a matrix: `redis:7.0.15-alpine`, the oldest supported
+line, and `redis:8.2.3-alpine`. The patches are pinned, so bump them on
+purpose. The `Lint, typecheck, build, test` check passes only when every leg
+passes, and fails when a leg fails, is cancelled or is skipped. The release
+workflow calls the same workflow before it publishes. To run both legs
+locally, use one disposable server per version:
+
+```bash
+docker run -d --rm --name redis-7015 -p 127.0.0.1:56370:6379 redis:7.0.15-alpine
+docker run -d --rm --name redis-823 -p 127.0.0.1:56382:6379 redis:8.2.3-alpine
+pnpm build
+WORKFLOW_REDIS_URL=redis://127.0.0.1:56370 WORKFLOW_REDIS_EXPECT_VERSION=7.0.15 pnpm test
+WORKFLOW_REDIS_URL=redis://127.0.0.1:56382 WORKFLOW_REDIS_EXPECT_VERSION=8.2.3 pnpm test
+docker stop redis-7015 redis-823
+```
+
+A local pass on both servers is local evidence only. It does not show the
+hosted CI result, which comes from the GitHub Actions run of the commit.
 
 ## End-to-end suite
 

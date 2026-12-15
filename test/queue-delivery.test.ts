@@ -193,7 +193,7 @@ describe('queue delivery (in-process handler)', () => {
   });
 
   it('defers consuming while no target is resolvable, without failing the send (rule 21)', async () => {
-    const test = make();
+    const test = make({ pollIntervalMs: 30_000 });
     const { messageId } = await test.queue.queue(QUEUE, {
       runId: newRunId(),
     });
@@ -219,6 +219,32 @@ describe('queue delivery (in-process handler)', () => {
       attempt: 1,
       deliveryCount: 1,
     });
+  });
+
+  it('never starts a producer-only worker even with a registered handler', async () => {
+    const producer = make({ skipWorkers: true });
+    const { redis, keys } = producer.ctx;
+    const { deliveries } = recordDeliveries(producer.queue);
+    await producer.queue.start();
+    const sent = await producer.queue.queue(QUEUE, { runId: newRunId() });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(deliveries).toHaveLength(0);
+    expect(await redis.pubsub('NUMSUB', keys.wakeQueueChannel())).toEqual([
+      keys.wakeQueueChannel(),
+      0,
+    ]);
+    expect(await storedMessage(producer, sent.messageId!)).toMatchObject({
+      state: 'due',
+      deliveries: '0',
+    });
+    const consumer = make({ keyPrefix: keys.prefix });
+    const other = recordDeliveries(consumer.queue);
+    await consumer.queue.start();
+    await until(
+      () => other.deliveries.length,
+      (n) => n === 1
+    );
+    expect(other.deliveries[0]?.messageId).toBe(sent.messageId);
   });
 
   it('claims only the prefixes it can deliver', async () => {

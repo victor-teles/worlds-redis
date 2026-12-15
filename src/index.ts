@@ -1,21 +1,33 @@
 import type { World, WorldCapabilities } from '@workflow/world';
-import {
-  mintedSpecVersion,
-  reenqueueActiveRuns,
-  resolveQueueNamespace,
-} from '@workflow/world';
+import { mintedSpecVersion } from '@workflow/world';
 import { type RedisWorldOptions, resolveConfig } from './config.js';
 import type { WorldContext } from './context.js';
+import { RunEncryptionError, resolveRunEncryption } from './encryption.js';
 import { createKeys } from './keys.js';
+import { createMaintenance, type MaintenanceTurn } from './maintenance.js';
 import { createQueue, type RedisQueue } from './queue/queue.js';
-import { createConnections } from './redis.js';
+import { createRecovery } from './queue/recovery.js';
+import { createConnections, monotonicNow, settlesBy } from './redis.js';
 import { createStorage } from './storage/index.js';
-import { createStreamer } from './streamer.js';
+import { createStreamer, type RedisStreamer } from './streamer.js';
 
-export type RedisWorld = World &
-  Pick<RedisQueue, 'registerHandler' | 'registerRoute'> & {
+export type RedisWorld = Omit<World, 'registerHandler' | 'registerRoute'> &
+  Pick<
+    RedisQueue,
+    | 'registerHandler'
+    | 'registerRoute'
+    | 'listParkedMessages'
+    | 'redriveParkedMessage'
+  > &
+  Pick<RedisStreamer, 'checkedStreams' | 'streamOwnership'> & {
     start(): Promise<void>;
     close(): Promise<void>;
+    /**
+     * One bounded maintenance turn: releases finished runs' waits and hooks
+     * and deletes expired retained hooks. Consuming processes run it on
+     * their own; with `skipWorkers` everywhere, call it until `idle`.
+     */
+    runMaintenance(): Promise<MaintenanceTurn>;
   };
 
 /**
@@ -26,6 +38,7 @@ export type RedisWorld = World &
  */
 export function createWorld(options: RedisWorldOptions = {}): RedisWorld {
   const config = resolveConfig(options);
+  const encryption = encryptionOf(options);
   const connections = createConnections(config);
   const ctx: WorldContext = {
     config,
@@ -36,7 +49,18 @@ export function createWorld(options: RedisWorldOptions = {}): RedisWorld {
   };
   const storage = createStorage(ctx);
   const streamer = createStreamer(ctx);
-  const queue = createQueue(ctx);
+  const recovery = createRecovery(ctx, storage.runs);
+  const maintenance = createMaintenance(ctx);
+  // Every consuming process, started lazily or by start(), sweeps
+  // periodically for work its producer recorded but never sent, and runs
+  // bounded maintenance turns.
+  const queue = createQueue(ctx, {
+    consumersStarted: () => {
+      recovery.start();
+      maintenance.start();
+    },
+  });
+  const strict = config.deploymentRouting === 'strict';
 
   // Capabilities fail closed: each flag is set only once its contract is
   // implemented and tested.
@@ -49,7 +73,13 @@ export function createWorld(options: RedisWorldOptions = {}): RedisWorld {
     hookResumeDedup: true,
     hookForceClaim: true,
     dynamicWorkflowCode: true,
+    // Only where a deployment id names one immutable build and the queue
+    // delivers a pinned run's messages to that build alone; the runtime's
+    // guard then re-routes a misrouted delivery instead of running it.
+    ...(strict && { deploymentAffinity: true }),
   };
+
+  let closing: Promise<void> | undefined;
 
   return {
     specVersion: mintedSpecVersion(process.env, {
@@ -60,26 +90,101 @@ export function createWorld(options: RedisWorldOptions = {}): RedisWorld {
     ...storage,
     ...streamer,
     ...queue,
+    // Only when configured: without it the SDK stores payloads unencrypted.
+    ...(encryption && {
+      getEncryptionKeyForRun: encryption.getEncryptionKeyForRun,
+    }),
     async start() {
       await queue.start();
       // This queue survives restarts, so no `queueLost`: a run's queued
-      // messages still arrive, and this only re-wakes each active run.
-      if (!config.skipWorkers) {
-        await reenqueueActiveRuns(
-          storage.runs,
-          queue.queue,
-          'better-world-redis',
-          resolveQueueNamespace()
-        );
-      }
+      // messages still arrive. The sweep wakes only the runs whose
+      // recorded work no message covers.
+      if (!config.skipWorkers) await recovery.sweep(true);
     },
-    async close() {
-      await queue.close();
-      await streamer.close();
-      await connections.close();
+    runMaintenance: () => maintenance.turn(),
+    /**
+     * Drains this process's deliveries (`drainTimeoutMs`), then closes
+     * streams and the connections this World owns. Everything after the
+     * drain shares one visibility timeout; whatever Redis has not answered
+     * by then is dropped, and its leases lapse. Idempotent.
+     */
+    close() {
+      closing ??= (async () => {
+        const by =
+          monotonicNow() + config.drainTimeoutMs + config.visibilityTimeoutMs;
+        // All stop now and share the budget: the queue claims nothing more
+        // while a sweep's page is still out, the sweep sends no more wakes,
+        // and maintenance starts no more pages. Runs and streams stay usable
+        // while deliveries drain.
+        await Promise.all([
+          settlesBy(recovery.close(), by),
+          settlesBy(maintenance.close(), by),
+          queue.close(by),
+        ]);
+        await settlesBy(streamer.close(), by);
+        await connections.close(by);
+      })();
+      return closing;
     },
   };
 }
 
+/**
+ * The run key provider, before any connection: invalid encryption settings
+ * throw here. The SDK's world loader replaces a `createWorld` error with a
+ * generic one, so the reason, which never contains key material, is also
+ * logged.
+ */
+function encryptionOf(options: RedisWorldOptions) {
+  try {
+    return resolveRunEncryption(options.encryption);
+  } catch (error) {
+    if (error instanceof RunEncryptionError) {
+      console.error(`[better-world-redis] ${error.message}`);
+    }
+    throw error;
+  }
+}
+
 export default createWorld;
 export type { RedisWorldConfig, RedisWorldOptions } from './config.js';
+export {
+  deriveRunKey,
+  RUN_KEY_LABEL,
+  RUN_KEY_SCHEDULE_FORMAT,
+  RunEncryptionError,
+  type RunEncryptionErrorCode,
+  type RunEncryptionOptions,
+  type RunKeySchedule,
+  type RunKeyVersion,
+  runKeyCheck,
+  runKeyScheduleSha256,
+} from './encryption.js';
+export type {
+  MaintenancePage,
+  MaintenanceTask,
+  MaintenanceTurn,
+} from './maintenance.js';
+export type {
+  QueueTargetOptions,
+  ResponseMode,
+} from './queue/handler.js';
+export type {
+  FailureReason,
+  ListParkedOptions,
+  ParkedMessage,
+  ParkedPage,
+  ParkReason,
+  RedriveRequest,
+  RedriveStatus,
+} from './queue/parked.js';
+export {
+  type CheckedStreamEntry,
+  type CheckedStreamOptions,
+  type CheckedStreams,
+  isStreamAccessDenied,
+  STREAM_ACCESS_DENIED,
+  STREAM_OWNERSHIP_CONFLICT,
+  type StreamOwnership,
+  userStreamName,
+} from './streamer.js';

@@ -163,14 +163,20 @@ export interface Signals {
     channel: string,
     listener: (message: string) => void
   ): Promise<() => void>;
-  close(): Promise<void>;
+  /** Closes the subscriber connection, dropping it at `deadline`. */
+  close(deadline?: number): Promise<void>;
 }
 
 export interface RedisConnections {
   /** The command connection shared by storage, queue and streamer. */
   readonly redis: Redis;
   readonly signals: Signals;
-  close(): Promise<void>;
+  /**
+   * Closes the connections this World owns, dropping any that has not
+   * closed by `deadline` (by {@link monotonicNow}). A connection passed in
+   * as `redis` is never closed.
+   */
+  close(deadline?: number): Promise<void>;
 }
 
 const ERROR_LOG_INTERVAL_MS = 30_000;
@@ -185,21 +191,56 @@ function logConnectionErrors(redis: Redis, label: string): void {
   });
 }
 
-async function quit(redis: Redis): Promise<void> {
+/** The longest wait for a `QUIT` reply before dropping the socket. */
+const QUIT_GRACE_MS = 2_000;
+
+/** This process's monotonic clock, in milliseconds: deadlines use it. */
+export const monotonicNow = (): number => performance.now();
+
+/**
+ * Waits for `work` until `deadline` (by {@link monotonicNow}) and reports
+ * whether it settled in time. `work` keeps running either way; its
+ * rejection is never unhandled.
+ */
+export async function settlesBy(
+  work: Promise<unknown> | undefined,
+  deadline: number
+): Promise<boolean> {
+  if (work === undefined) return true;
+  const done = work.then(
+    () => true,
+    () => true
+  );
+  const remaining = deadline - monotonicNow();
+  if (!(remaining > 0)) return Promise.race([done, Promise.resolve(false)]);
+  if (remaining === Number.POSITIVE_INFINITY) return done;
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), remaining);
+  });
+  try {
+    return await Promise.race([done, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Closes an owned connection, dropping it once `deadline` passes. */
+async function quit(redis: Redis, deadline: number): Promise<void> {
   if (redis.status === 'end') return;
   if (redis.status !== 'ready') {
     redis.disconnect();
     return;
   }
   // A stalled connection may never answer QUIT either.
-  const timer = setTimeout(() => redis.disconnect(), 2_000);
-  try {
-    await redis.quit();
-  } catch {
-    redis.disconnect();
-  } finally {
-    clearTimeout(timer);
-  }
+  // A timeout can itself reject QUIT. Disconnect once, not again when
+  // ioredis reports that rejection on the already closed socket.
+  let rejected = false;
+  const quitting = redis.quit().catch(() => {
+    rejected = true;
+  });
+  const by = Math.min(deadline, monotonicNow() + QUIT_GRACE_MS);
+  if (!(await settlesBy(quitting, by)) || rejected) redis.disconnect();
 }
 
 function createSignals(source: Redis): Signals {
@@ -213,6 +254,12 @@ function createSignals(source: Redis): Signals {
       enableAutoPipelining: false,
       // SUBSCRIBE is issued immediately, while this new socket connects.
       enableOfflineQueue: true,
+      // This socket owns its subscriptions even when the caller disables
+      // automatic resubscription on the command client.
+      autoResubscribe: true,
+      retryStrategy: (attempt: number) =>
+        Math.min(2_000, 100 * 2 ** Math.min(5, attempt - 1)) *
+        (0.5 + Math.random() / 2),
     });
     logConnectionErrors(created, 'subscriber connection');
     created.on('message', (channel: string, message: string) => {
@@ -263,12 +310,15 @@ function createSignals(source: Redis): Signals {
         subscriber?.unsubscribe(channel).catch(() => {});
       };
     },
-    async close() {
+    async close(deadline = monotonicNow() + QUIT_GRACE_MS) {
+      // Do not queue QUIT behind a SUBSCRIBE that may never answer.
+      const subscribing = pending.size > 0;
       listeners.clear();
       pending.clear();
       const current = subscriber;
       subscriber = undefined;
-      if (current) await quit(current);
+      if (subscribing) current?.disconnect();
+      else if (current) await quit(current, deadline);
     },
   };
 }
@@ -328,9 +378,9 @@ export function createConnections(config: RedisWorldConfig): RedisConnections {
   return {
     redis,
     signals,
-    async close() {
-      await signals.close();
-      if (owned) await quit(redis);
+    async close(deadline = monotonicNow() + QUIT_GRACE_MS) {
+      await signals.close(deadline);
+      if (owned) await quit(redis, deadline);
     },
   };
 }
