@@ -1332,6 +1332,59 @@ return reply
 );
 
 /**
+ * The queue's health snapshot: counts and oldest scores of bounded
+ * indexes, never a scan. Read-only (`no-writes`), so it also answers while
+ * Redis refuses writes for memory.
+ *
+ * ARGV: prefix, deployment (`''`: the global due index; else that
+ * deployment's), callerNowMs (World clock, for maintenance indexes),
+ * parkedSample. Reply: `{ 'ok', redisNowMs, eligible, oldestEligibleScore
+ * | '', scheduled, inflight, expiredLeases, parked, oldestParkedAt | '',
+ * gateDrains, recoverySweeping (0/1), cleanupBacklog, oldestCleanup | '',
+ * oldestOverdueExpiry | '', oldestOverduePurge | '' }`.
+ */
+export const QUEUE_HEALTH = luaScript(
+  'queue_health',
+  '#!lua flags=no-writes',
+  LUA_KEYS,
+  `
+K.init(ARGV[1])
+local dep, callerNow, sample = ARGV[2], ARGV[3], tonumber(ARGV[4])
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local nowText = string.format('%.0f', now)
+local due = dep == '' and K.queueDue() or K.queueDueByDeployment(dep)
+local function first(index, max)
+  local row = redis.call('ZRANGEBYSCORE', index, '-inf', max, 'WITHSCORES',
+    'LIMIT', 0, 1)
+  return row[2] or ''
+end
+local eligible = redis.call('ZCOUNT', due, '-inf', nowText)
+local parkedIds = redis.call('ZRANGE', K.queueParked(), 0, sample - 1)
+local oldestParked = ''
+for _, id in ipairs(parkedIds) do
+  local at = tonumber(redis.call('HGET', K.queueMessage(id), 'parkedAt') or '')
+  if at and (oldestParked == '' or at < oldestParked) then oldestParked = at end
+end
+local recovery = redis.call('HGET', K.queueRecovery(), 'until')
+local sweeping = (tonumber(recovery or '') or 0) > now and 1 or 0
+local firstCleanup = redis.call('ZRANGE', K.runCleanups(), 0, 0, 'WITHSCORES')
+return {'ok', nowText, eligible, first(due, nowText),
+  redis.call('ZCOUNT', due, '(' .. nowText, '+inf'),
+  redis.call('ZCARD', K.queueInflight()),
+  redis.call('ZCOUNT', K.queueInflight(), '-inf', nowText),
+  redis.call('ZCARD', K.queueParked()),
+  oldestParked == '' and '' or string.format('%.0f', oldestParked),
+  redis.call('ZCARD', K.queueGateDrains()),
+  sweeping,
+  redis.call('ZCARD', K.runCleanups()),
+  firstCleanup[2] or '',
+  first(K.hookExpiry(), callerNow),
+  first(K.runPurges(), callerNow)}
+`
+);
+
+/**
  * The shared recovery sweep's coordinator lease (`P:q:recovery`: `owner`,
  * `until`, `cursor`, `upper`, `next`, Redis ms). One process sweeps at a time; a
  * lapsed lease is taken over with its cursor, so a sweep resumes where its

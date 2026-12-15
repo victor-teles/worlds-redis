@@ -1,5 +1,6 @@
 import { QueuePrefix } from '@workflow/world';
 import type { WorldContext } from '../context.js';
+import { NO_DIAGNOSTICS } from '../diagnostics.js';
 import {
   PARKED_FIELDS,
   QUEUE_PARKED_LIST,
@@ -225,7 +226,9 @@ export function createParkedMessages(ctx: WorldContext): ParkedMessages {
           )
         )
       );
-      return { status: text(reply[0]) as RedriveStatus };
+      const status = text(reply[0]) as RedriveStatus;
+      (ctx.diagnostics ?? NO_DIAGNOSTICS).count('queue.redrives', { status });
+      return { status };
     },
   };
 }

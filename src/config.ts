@@ -1,4 +1,5 @@
 import type { Redis } from 'ioredis';
+import type { DiagnosticsConfig, DiagnosticsOptions } from './diagnostics.js';
 import type { RunEncryptionOptions } from './encryption.js';
 
 /** Resolved configuration of one World instance. */
@@ -56,11 +57,24 @@ export interface RedisWorldConfig {
    * run, in milliseconds: its producer's own wake is usually on its way.
    */
   recoveryGraceMs: number;
+  /**
+   * Opt-in signals: absent (the default), the World records nothing and
+   * starts no timer. `health()` works either way. See the README's
+   * "Health and diagnostics".
+   */
+  diagnostics?: DiagnosticsConfig;
 }
 
 export type DeploymentRouting = 'shared' | 'strict';
 
-export type RedisWorldOptions = Partial<RedisWorldConfig> & {
+export type RedisWorldOptions = Partial<
+  Omit<RedisWorldConfig, 'diagnostics'>
+> & {
+  /**
+   * Opt-in diagnostics: a sink that receives coalesced, allowlisted
+   * signals in batches. Options only: a sink is code.
+   */
+  diagnostics?: DiagnosticsOptions;
   /**
    * Opt-in run encryption (off by default). Overrides the
    * `WORKFLOW_REDIS_ENCRYPTION_*` variables. Validated when the World is
@@ -75,6 +89,8 @@ export const DEFAULT_KEY_PREFIX = 'workflow';
 export const DEFAULT_DEPLOYMENT_ID = 'redis';
 export const DEFAULT_RECOVERY_INTERVAL_MS = 60_000;
 export const DEFAULT_RECOVERY_GRACE_MS = 15_000;
+export const DEFAULT_DIAGNOSTICS_FLUSH_INTERVAL_MS = 10_000;
+export const DEFAULT_DIAGNOSTICS_SAMPLE_INTERVAL_MS = 60_000;
 
 /**
  * A deployment id strict routing accepts. The Lua `routable` check in
@@ -222,6 +238,9 @@ export function resolveConfig(
       DEFAULT_RECOVERY_GRACE_MS
   );
   return {
+    ...(options.diagnostics && {
+      diagnostics: resolveDiagnostics(options.diagnostics),
+    }),
     url:
       options.url ??
       nonEmpty(env.WORKFLOW_REDIS_URL) ??
@@ -248,6 +267,29 @@ export function resolveConfig(
     deploymentRouting,
     recoveryIntervalMs,
     recoveryGraceMs,
+  };
+}
+
+function resolveDiagnostics(options: DiagnosticsOptions): DiagnosticsConfig {
+  if (typeof options.sink !== 'function') {
+    throw new Error('diagnostics.sink must be a function');
+  }
+  const flushIntervalMs = timerOption(
+    'diagnostics.flushIntervalMs',
+    options.flushIntervalMs ?? DEFAULT_DIAGNOSTICS_FLUSH_INTERVAL_MS
+  );
+  if (flushIntervalMs === 0) {
+    throw new Error(
+      'Invalid diagnostics.flushIntervalMs 0: use a positive integer'
+    );
+  }
+  return {
+    sink: options.sink,
+    flushIntervalMs,
+    sampleIntervalMs: timerOption(
+      'diagnostics.sampleIntervalMs',
+      options.sampleIntervalMs ?? DEFAULT_DIAGNOSTICS_SAMPLE_INTERVAL_MS
+    ),
   };
 }
 

@@ -1,5 +1,6 @@
 import { createLogLimiter } from '@workflow/utils';
 import type { WorldContext } from './context.js';
+import { NO_DIAGNOSTICS } from './diagnostics.js';
 import {
   HOOK_MAINTENANCE_SOURCE,
   MAINTENANCE_PAGE_LIMIT,
@@ -80,6 +81,7 @@ export interface Maintenance {
  */
 export function createMaintenance(ctx: WorldContext): Maintenance {
   const { keys, redis } = ctx;
+  const diagnostics = ctx.diagnostics ?? NO_DIAGNOSTICS;
   const logFailure = createLogLimiter();
   let closed = false;
   let started = false;
@@ -122,6 +124,10 @@ export function createMaintenance(ctx: WorldContext): Maintenance {
         if (pages.length === MAINTENANCE_PAGES_PER_TURN) break;
         const { more, ...done } = await page(task);
         pages.push(done);
+        diagnostics.count('maintenance.pages', { task });
+        if (done.removed > 0) {
+          diagnostics.count('maintenance.removed', { task }, done.removed);
+        }
         if (!more) pending.delete(task);
       }
     }
@@ -146,6 +152,7 @@ export function createMaintenance(ctx: WorldContext): Maintenance {
         if ((await turn()).status === 'more') next = MAINTENANCE_BUSY_PAUSE_MS;
       } catch (error) {
         if (!closed) {
+          diagnostics.count('maintenance.failures');
           logFailure((failuresSinceLastLog) =>
             console.warn(
               '[better-world-redis] maintenance failed; the next turn resumes it',

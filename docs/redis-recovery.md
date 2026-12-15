@@ -3,7 +3,14 @@
 This runbook covers how to recover the Redis that a better-world-redis
 deployment uses, and what each kind of recovery loses. The drill in
 [`scripts/redis-recovery.mjs`](../scripts/redis-recovery.mjs) rehearses the
-three recovery modes against disposable local Redis processes.
+three recovery modes against disposable local Redis processes. The
+[soak](#soak) in [`scripts/redis-soak.mjs`](../scripts/redis-soak.mjs) runs a
+mixed workload through reconnects, worker deaths, a build change and memory
+pressure, and accounts for every operation. The last sections cover
+[capacity budgets](#capacity-budgets), the
+[rehearsal before raising traffic](#before-raising-traffic),
+[failure triage](#failure-triage) and how to
+[pause or roll back](#pause-or-roll-back).
 
 The World keeps all of its state in one Redis: runs, event logs, steps,
 waits, hooks and their tokens, resume deduplication records, start-hook
@@ -71,6 +78,25 @@ The application must assume that every step whose effect left the process
   rely only on `experimental_rateLimit()` for it. Enforce it at an authority
   that does not fail together with this Redis, such as the provider's own
   limit or a strongly consistent store.
+
+## Signals before and during an incident
+
+[`world.health()`](../README.md#health-and-diagnostics) and the
+diagnostics gauges show the Redis conditions that lead to this runbook.
+They read `INFO` only; they never change a setting. Each check is
+independent, and any field can be unknown.
+
+| Signal                                                                | What it means                                                         | Action                                                                                                                      |
+| --------------------------------------------------------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `evictedSinceLastSample` above 0 (`redis.evicted_keys`)               | Redis deleted keys for memory: acknowledged writes are gone           | Treat as a [lost write](#what-a-lost-write-does). Set `noeviction`, add memory, then reconcile external effects             |
+| `evictionPolicyStatus: 'unsafe'` (`redis.eviction_policy_unsafe` = 1) | The next memory peak evicts data instead of refusing writes           | Set `maxmemory-policy noeviction` before raising traffic                                                                    |
+| `headroomBytes` falling, or `maxMemoryBytes: 0`                       | Writes will soon be refused; with `0`, Redis sets no limit of its own | Add memory or delete retained history. With `0`, watch the host or provider memory metric                                   |
+| `persistenceFailing: true` (`redis.persistence_failing` = 1)          | The last RDB save or AOF write failed                                 | Fix the disk or permissions. Until then a restart returns to the last good save, and Redis may refuse writes                |
+| `aofEnabled: false`                                                   | A restart loses everything since the last RDB save                    | Turn on AOF (see the README's operational requirements)                                                                     |
+| `replicaLagSeconds` above the recovery point objective                | A failover now loses about that much acknowledged history             | Do not fail over on purpose until the lag is back to 0. During an outage, record the last lag seen in the timeline (step 1) |
+| `role: 'replica'`, or `primaryLinkUp: false`                          | The World reached a replica: writes fail, or the replica is stale     | Point the World at the primary endpoint; check the provider's failover state                                                |
+| `info: 'denied'` or `'unavailable'`                                   | No Redis-side signal from this user                                   | Read the provider's memory, eviction, persistence and replication-lag metrics instead                                       |
+| `expiredLeases` and `oldestEligibleAgeMs` rising while workers run    | Consumers died or stall; work waits                                   | Check `live`, `pollStale` and `renewalStale` on each worker and restart those that fail liveness                            |
 
 ## Recovery objectives (owners fill in)
 
@@ -188,7 +214,8 @@ The drill needs `redis-server` 7.0 or later on `PATH`. To select a
 version, put that version's directory first in `PATH`. The drill uses the
 built package in `dist/` through its public API.
 
-The drill prints one JSON line per event. The output includes versions, AOF
+The drill prints one JSON line per event. The output includes the commit
+(and whether the tree was clean), a digest of `dist/`, versions, AOF
 settings, replication offsets, IDs, timings and result categories. It never
 includes payloads or credentials. The exit code is 0 only when every
 selected scenario passed and no child process survived.
@@ -276,3 +303,271 @@ The drill also passed in these checks:
   their own evidence.
 - Managed-provider failover, and the recovery targets of a specific
   service, need separate operational drills.
+
+## Soak
+
+```bash
+pnpm build
+node scripts/redis-soak.mjs --profile smoke         # about 1.5 minutes
+node scripts/redis-soak.mjs --profile long          # about 13 minutes
+node scripts/redis-soak.mjs --profile long --seed 7 --duration 300
+node scripts/redis-soak.mjs --profile smoke --inject-fault stream-digest
+```
+
+The soak follows the drill's [safety rules](#safety-rules): it starts its
+own `redis-server` (7.0 or later, from `PATH`) on loopback with AOF
+`everysec` and `maxmemory-policy noeviction`, refuses `--url`, removes
+every inherited `WORKFLOW_*`, `REDIS_*` and `PORT` variable, and checks the
+server's identity before every fault. All of its connections except one
+observer go through an owned TCP proxy. It uses the built package in
+`dist/`: the producer runs in the soak process and the consumers in forked
+worker processes.
+
+### Workload and faults
+
+For the profile's duration, from a seeded generator, the producer:
+
+- starts runs whose programs are `plain`, `step` (a background step),
+  `sleep` (a 1–8 s wait, timer first), `hook` (resumed 0.3–3.3 s later
+  with a `resumeId`), `slow` (an 800 ms first delivery that three more wakes
+  arrive during) and, a few each, `sleeplong` (a one-hour wait) and
+  `hookidle` (a hook nobody resumes);
+- sends tasks (some slow), pairs of sends under one idempotency key, and
+  extra wakes to active runs;
+- writes a long-lived binary stream of 1–2,048-byte chunks.
+
+Meanwhile it injects these faults:
+
+| Fault       | What happens                                                                                                                                                                                                         |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reconnect   | Every proxied connection is dropped (commands, pub/sub, workers). Replies in flight are lost                                                                                                                         |
+| Worker kill | A slow task is sent, and the worker that is running it is killed with SIGKILL. A new worker of the same build starts                                                                                                 |
+| Two builds  | Halfway, build B's workers start and build A's close (`close()` with a drain). Runs started on A, with their timers and hooks, finish on B                                                                           |
+| Memory      | `maxmemory` is set just above the used memory. Ballast stream chunks are written until Redis refuses one, and more keep it at the limit for the hold time. Then the old limit returns and a probe task must complete |
+
+The `long` profile also runs a replica of the primary and reports its lag
+and offsets.
+
+### Ledger and pass criteria
+
+The soak keeps a ledger outside Redis, in its own memory and in
+`ledger.jsonl`: every logical operation with its receipt (outcome and message
+ID), every delivery each handler reports (message, delivery count, worker,
+start, end and result) and every fault with its time. After the workload it
+stops producing, closes the streams and drains for at most the profile's
+drain window. Then it reads Redis directly and reconciles each operation:
+
+| Class             | Meaning                                                                                                                                                  |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `complete`        | Delivered and answered, or the run completed, or the chunk is in its place                                                                               |
+| `covered`         | A wake that no delivery carried, folded by the run gate into a re-run of its run, which completed; or a send with an unknown outcome whose run completed |
+| `outstanding`     | A `sleeplong` run and its timer, due in the future; a `hookidle` run whose hook exists and was not resumed                                               |
+| `parked-expected` | A message parked on purpose. The soak parks nothing on purpose, so any parking fails                                                                     |
+| `refused`         | A definite refusal (Redis `OOM`) that left no trace: not delivered, not stored                                                                           |
+| `not-accepted`    | An unknown outcome that the handler ledger and Redis both show was never stored, once the queue settled                                                  |
+
+A repeated delivery of one message must be explained: the previous delivery
+failed or asked to run later, its worker was killed or closed, the run
+gate re-ran it on the same worker, or a reconnect, a kill or memory pressure
+happened within 5 seconds of its completion, so its acknowledgement could
+be lost. Missing history is explained only by a recorded promotion or
+restore fault whose loss window covers the operation; the soak records
+none, so here missing history always fails.
+
+The run passes only when every check in the report holds:
+
+- every operation is in a class above, with no failure (`ledgerAccounted`);
+- the queue settled within the drain window: nothing in flight, nothing
+  overdue, no future message other than the `sleeplong` timers, no run
+  still open (`drained`), no other message left (`noLeakedMessages`), no
+  gate or drain left (`noGatesLeft`), nothing parked (`noParked`);
+- no eviction, and `noeviction` throughout;
+- each fault happened and had an effect: at least one reconnect; a worker
+  killed while running a delivery that another worker then completed; at
+  least one coalesced wake; runs and timers from build A finished on build
+  B; a refusal under memory pressure; a probe that completed after the
+  pressure, with every worker ready;
+- every program completed at least once, the producer finished, the
+  replica caught up (`long`), and every owned process, port and directory
+  is gone.
+
+`--inject-fault unknown-outcome`, `stream-digest` or `lost-delivery`
+damages the ledger after the run (an operation without an outcome, a wrong
+chunk digest, a deleted delivery) to show that the checks fail; the exit
+code is then 1.
+
+The report, `report.json` next to `ledger.jsonl` (in a new temporary
+directory, or `--out`), holds the commit and whether the tree was clean, a
+digest of `dist/`, the package version, Node.js, the Redis version, the
+profile, seed and settings, durations, the ledger totals and the signals
+below. It never holds payloads, error text or credentials.
+
+| Signal                                                          | Source                                                |
+| --------------------------------------------------------------- | ----------------------------------------------------- |
+| Accepted operations and completed runs per second               | The ledger                                            |
+| Run latency p50/p95/p99 (`plain` and `step`)                    | Start to the `run_completed` write                    |
+| Producer call latency p50/p99                                   | `run_created` and task sends                          |
+| Oldest eligible age, in flight, expired leases                  | `world.health().queue`, sampled every second          |
+| Memory first, peak and last; evictions; replica lag             | `world.health().redis`                                |
+| Script time per script (calls, mean, max)                       | The diagnostics sink of the producer and every worker |
+| Lease losses, retries, re-runs, recovered runs, parks by reason | Diagnostics counters and `listParkedMessages()`       |
+
+### Results
+
+Local runs on 2026-12-15: macOS arm64, Node.js 24.14.0, Redis built from
+source, a working tree with uncommitted changes. Hosted runs are not
+recorded here.
+
+| Run                 | Redis  | Seed  | Workload / drain | Operations (accepted) | Complete | Covered | Outstanding | Refused | Failures | Result |
+| ------------------- | ------ | ----- | ---------------- | --------------------- | -------- | ------- | ----------- | ------- | -------- | ------ |
+| `smoke`             | 7.0.15 | 15001 | 25.1 s / 6.4 s   | 1,144 (1,067)         | 1,008    | 53      | 6           | 77      | 0        | Passed |
+| `smoke`             | 8.2.3  | 15001 | 25.1 s / 7.2 s   | 1,161 (1,104)         | 1,041    | 57      | 6           | 57      | 0        | Passed |
+| `long` with replica | 7.0.15 | 15002 | 600 s / 6.1 s    | 39,463 (38,952)       | 37,054   | 1,883   | 15          | 511     | 0        | Passed |
+| `long` with replica | 8.2.3  | 15002 | 600 s / 5.9 s    | 39,623 (39,089)       | 37,365   | 1,709   | 15          | 534     | 0        | Passed |
+
+"Outstanding" is the idle hooks and long sleeps, which are meant to stay
+open. "Refused" is operations that Redis refused under memory pressure;
+each refusal was checked to have left nothing behind.
+
+In the `long` run on 7.0.15: 29 connection drops, 39 worker kills (37 with
+a delivery in hand, 66 redeliveries after a kill), 1,875 wakes coalesced,
+14 runs spanning the build switch, 551 refused attempts, and a probe task
+accepted 5 ms after pressure was lifted. Run latency was p50/p95/p99 =
+6/14/96 ms, the oldest eligible message was at most 1.1 s old, memory grew
+from 3.1 MB to 39.8 MB, nothing was evicted, the replica lagged at most 1 s
+and ended at the primary's offset, and all 47 child processes were gone at
+the end. The 8.2.3 run was close: p50/p95/p99 = 7/15/117 ms, oldest
+eligible 0.5 s, memory 2.7 MB to 36.9 MB.
+
+With `--inject-fault` (smoke, 15 s, 8.2.3), each run failed with exit
+code 1 and one ledger failure: `unknown-outcome` gave `outcome-missing`,
+`stream-digest` gave `corrupted`, `lost-delivery` gave `lost`. The drill
+(`--scenario all`) passed on 7.0.15 and 8.2.3; in `promotion`, the stale
+replica admitted a second rate call 10 ms after the first.
+
+### Limits of the soak
+
+- One host, loopback, fast disk. Throughput and latency are this machine's,
+  not a capacity figure for production.
+- The soak never restarts, restores or promotes Redis: the drill above
+  covers those, and the reconciliation would fail missing history. The
+  `promotion` drill shows the demonstrated limit: a stale replica, once
+  promoted, has lost a rate reservation and admits a second call inside the
+  minute.
+- Memory pressure is reached by lowering `maxmemory` on a small instance,
+  not by filling a production-sized one, and it is held for seconds.
+- Deliberate parking (256 attempts with backoff) does not fit in a bounded
+  run; `test/queue-parked.test.ts` covers it. Any parking in the soak fails.
+- The workload drives the World directly, as the runtime would, with
+  synthetic programs. The packed SDK smoke and the end-to-end suite cover
+  the real runtime.
+
+## Scheduled and release evidence
+
+| Where                               | When                                 | What                                                                                                                                                                            |
+| ----------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `.github/workflows/ci.yml`          | Every pull request, push and release | Unit and conformance suites with the fault suite required, and the soak `smoke` profile, on Redis 7.0.15 and 8.2.3                                                              |
+| `.github/workflows/release.yml`     | A version tag                        | The CI workflow and the packed SDK smoke on the tagged commit; see the README's "Releases"                                                                                      |
+| `.github/workflows/reliability.yml` | Nightly, and by hand                 | The soak `long` profile and every drill, on both Redis lines. By hand: the profile (`long`, `smoke`, `none`), the drills (a list, `all` or `none`), the Redis line and the seed |
+
+Each run uploads its sanitized reports as artifacts. A result covers the
+commit it ran on only. A nightly result from another commit is not
+evidence for a release.
+
+## Capacity budgets
+
+The soak and the drills check correctness; they do not size production.
+Set budgets from a baseline measured on infrastructure like production's,
+then alert on the difference:
+
+1. Run the candidate against a staging Redis with production's settings
+   (provider, size, persistence, replication) and a workload shaped like
+   production's peak: the same mix of runs, steps, sleeps, hooks and stream
+   volume, from the same number of processes. Record over at least one
+   hour: run latency p50 and p99, `oldestEligibleAgeMs`, `inflight`,
+   `expiredLeases`, used memory per active run and per retained run, the
+   `redis.script_time` maximum per script, replica lag and Redis CPU.
+2. Derive each budget from the baseline with headroom you choose, and
+   record both. For example: production peak at most half of the rate the
+   baseline sustained with p99 inside target; `oldestEligibleAgeMs` alert at
+   5× its baseline peak; memory alert when headroom falls below 20 % of
+   `maxmemory`, or below one day of measured growth; replica lag alert at
+   the recovery point objective.
+3. Rerun the baseline when the workload, the Redis settings or provider,
+   or the client versions change, and after any change to this package's
+   scripts.
+
+| Budget                                      | Baseline | Limit | Measured on (date, commit, Redis) |
+| ------------------------------------------- | -------- | ----- | --------------------------------- |
+| Sustained accepted operations per second    |          |       |                                   |
+| Run latency p99                             |          |       |                                   |
+| `oldestEligibleAgeMs` peak                  |          |       |                                   |
+| Memory per retained run, and growth per day |          |       |                                   |
+| `redis.script_time` max (slowest script)    |          |       |                                   |
+| Replica lag peak                            |          |       |                                   |
+
+## Before raising traffic
+
+Before a release takes more traffic than the last one carried (a new
+region, a bigger tenant, a lower `workerConcurrency`, a new Redis plan),
+rehearse on the exact candidate commit:
+
+1. The release workflow passed on the tag: `check`, `smoke` and `gate`
+   green, and the gate summary names the commit and the tested tarball's
+   digest.
+2. `reliability.yml` passed by hand on the candidate commit: the `long`
+   soak and every drill, on the Redis line production runs.
+3. The capacity baseline above ran on the candidate at the new peak, and
+   every budget holds.
+4. The [recovery objectives](#recovery-objectives-owners-fill-in) are
+   current, and a managed failover on the production provider has been
+   drilled separately (this repository cannot).
+5. The pause and rollback steps below are written down for this release,
+   with the previous version and build named.
+
+Record the run links and results with the release. Skip none of these on
+the grounds that a nightly passed.
+
+## Failure triage
+
+| What failed                                                                          | Likely meaning                                                                        | First action                                                                                                       |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `release gate`: a required job                                                       | A Redis leg, the fault suite, the soak smoke or the packed SDK lane failed            | Open that job. Do not rerun until green blindly: read the failing test or report first                             |
+| `release gate`: evidence commit, version or empty                                    | The smoke tested another commit or version, a dirty tree, or no tests                 | Fix the tag or the package version; check the smoke job's `summary.txt`                                            |
+| Soak `ledgerAccounted`: `lost`                                                       | An accepted operation is in neither the handler ledger nor Redis                      | Treat as a data-loss bug. Keep the report and ledger; reproduce with the same profile and seed                     |
+| Soak `ledgerAccounted`: `multiply-accounted`                                         | A message completed twice with no fault near it, or one operation became two messages | A delivery or deduplication bug: compare the deliveries' workers, counts and times in `ledger.jsonl`               |
+| Soak `ledgerAccounted`: `stalled`, `stalled-run`                                     | Work is still due or a run did not finish within the drain                            | Check `queue.retries`, `recovery.recovered` and worker warnings; a lost wake that recovery did not repair is a bug |
+| Soak `ledgerAccounted`: stream reasons                                               | A chunk is lost, reordered, corrupted, extra, or the stream did not close             | A stream append or receipt bug; the report lists the chunk positions                                               |
+| Soak `noEvictions` or `noevictionPolicy`                                             | Redis evicted keys or ran another policy                                              | The soak's own server: a soak bug. In production: page, see [signals](#signals-before-and-during-an-incident)      |
+| Soak `recoveredAfterPressure`                                                        | Work did not resume within the bound after memory came back                           | Check whether workers reported ready; look for a claim loop that stopped                                           |
+| Soak coverage checks (`churn`, `gateCoalescing`, `buildsSpanned`, `pressureReached`) | A fault did not happen or had no effect: the run proved less than it claims           | Not a product failure by itself. Fix the soak's schedule; do not count the run as evidence                         |
+| A drill scenario                                                                     | See [the drill's results](#results) for what each checks                              | Rerun that scenario alone to confirm; compare with the last passing report                                         |
+| Any `cleanup` or `cleanedUp`                                                         | An owned process, port or directory survived                                          | Find and stop the process by the reported pid; fix the script                                                      |
+
+## Pause or roll back
+
+To stop the damage first and decide later:
+
+1. **Pause intake.** Stop starting new runs (feature flag, or scale the
+   producers that call `start()` to zero). Consumers keep draining what is
+   queued; `health().queue` shows the backlog falling.
+2. **Pause consumers** only when deliveries themselves cause harm: stop the
+   worker processes (`close()` lets deliveries finish for `drainTimeoutMs`,
+   0 by default, then gives the rest back). Messages stay in Redis, delayed
+   ones keep their due times, and nothing is lost while no consumer runs.
+3. **Roll back the app build** by the rules in the README's "Deployments".
+   Under shared routing, every consumer must run one replay-compatible
+   build. Under strict routing, keep a worker for every build with active
+   runs. Do not downgrade consumers past a change the README marks as
+   needing all consumers upgraded together without its downgrade steps
+   (parked messages, gates).
+4. **Roll back the package** by pinning the previous version in the app and
+   redeploying. On npm, move the dist-tag back
+   (`npm dist-tag add better-world-redis@<previous> latest`) and deprecate the
+   bad version (`npm deprecate better-world-redis@<bad> "<reason>"`). Do not
+   unpublish.
+5. **Roll back Redis** only by the [operator sequence](#operator-sequence)
+   above: never two writable copies, and reconcile external effects first.
+
+Resume in the reverse order: Redis, then one consumer of the chosen build,
+then producers, watching `ready`, `oldestEligibleAgeMs` and `parked`.

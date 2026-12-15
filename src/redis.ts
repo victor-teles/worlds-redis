@@ -51,12 +51,53 @@ export interface LuaScript {
   readonly sha: string;
 }
 
+/** Every script name, fixed when the modules load: a finite label set. */
+const names = new Set<string>();
+
+export function scriptNames(): ReadonlySet<string> {
+  return names;
+}
+
+/**
+ * Sees each script call on one connection once, a NOSCRIPT resend
+ * included: its total time by this process's monotonic clock, whether it
+ * succeeded, and whether the script had to be resent.
+ */
+export type ScriptObserver = (
+  name: string,
+  ms: number,
+  ok: boolean,
+  reloaded: boolean
+) => void;
+
+const observers = new WeakMap<Redis, Set<ScriptObserver>>();
+
+/**
+ * Observes the script calls on `redis` until the returned function is
+ * called. Worlds that share a caller's connection see each other's calls.
+ */
+export function observeScripts(
+  redis: Redis,
+  observer: ScriptObserver
+): () => void {
+  let set = observers.get(redis);
+  if (!set) {
+    set = new Set();
+    observers.set(redis, set);
+  }
+  set.add(observer);
+  return () => {
+    set.delete(observer);
+  };
+}
+
 /**
  * Builds a script from source parts (shared preambles first). The name is
- * for error messages only.
+ * for error messages and the `script` diagnostics label: keep it fixed.
  */
 export function luaScript(name: string, ...parts: string[]): LuaScript {
   const source = parts.join('\n');
+  names.add(name);
   return {
     name,
     source,
@@ -76,6 +117,51 @@ function isNoScript(error: unknown): boolean {
   return error instanceof Error && error.message.startsWith('NOSCRIPT');
 }
 
+/**
+ * Sends `script` by SHA, and once more in full on NOSCRIPT: one logical
+ * call for observers.
+ */
+async function callScript(
+  redis: Redis,
+  script: LuaScript,
+  bySha: () => Promise<unknown>,
+  bySource: () => Promise<unknown>
+): Promise<unknown> {
+  const watching = observers.get(redis);
+  if (!watching?.size) {
+    try {
+      return await bySha();
+    } catch (error) {
+      if (!isNoScript(error)) throw error;
+      return bySource();
+    }
+  }
+  const startedAt = monotonicNow();
+  let ok = false;
+  let reloaded = false;
+  try {
+    let reply: unknown;
+    try {
+      reply = await bySha();
+    } catch (error) {
+      if (!isNoScript(error)) throw error;
+      reloaded = true;
+      reply = await bySource();
+    }
+    ok = true;
+    return reply;
+  } finally {
+    const ms = monotonicNow() - startedAt;
+    for (const observer of watching) {
+      try {
+        observer(script.name, ms, ok, reloaded);
+      } catch {
+        // An observer never fails a script call.
+      }
+    }
+  }
+}
+
 /** Runs a script whose reply holds strings and integers only. */
 export async function evalScript(
   redis: Redis,
@@ -84,12 +170,12 @@ export async function evalScript(
   args: readonly ScriptArg[]
 ): Promise<unknown> {
   const argv = args.map(toArg);
-  try {
-    return await redis.evalsha(script.sha, keys.length, ...keys, ...argv);
-  } catch (error) {
-    if (!isNoScript(error)) throw error;
-    return redis.eval(script.source, keys.length, ...keys, ...argv);
-  }
+  return callScript(
+    redis,
+    script,
+    () => redis.evalsha(script.sha, keys.length, ...keys, ...argv),
+    () => redis.eval(script.source, keys.length, ...keys, ...argv)
+  );
 }
 
 /** Runs a script whose reply holds binary values: bulk strings come back as Buffers. */
@@ -104,17 +190,12 @@ export async function evalScriptBuffer(
   // re-adds the command name only for `call`, so `callBuffer` would send
   // the SHA as the command.
   const buffered = redis as unknown as BufferScripts;
-  try {
-    return await buffered.evalshaBuffer(
-      script.sha,
-      keys.length,
-      ...keys,
-      ...argv
-    );
-  } catch (error) {
-    if (!isNoScript(error)) throw error;
-    return buffered.evalBuffer(script.source, keys.length, ...keys, ...argv);
-  }
+  return callScript(
+    redis,
+    script,
+    () => buffered.evalshaBuffer(script.sha, keys.length, ...keys, ...argv),
+    () => buffered.evalBuffer(script.source, keys.length, ...keys, ...argv)
+  );
 }
 
 /** ioredis's Buffer-reply script commands, present at runtime but untyped. */
@@ -165,6 +246,11 @@ export interface Signals {
   ): Promise<() => void>;
   /** Closes the subscriber connection, dropping it at `deadline`. */
   close(deadline?: number): Promise<void>;
+  /**
+   * Whether the subscriber connection is up now; `true` before any
+   * subscription opened it. Optional: test doubles may omit it.
+   */
+  connected?(): boolean;
 }
 
 export interface RedisConnections {
@@ -309,6 +395,9 @@ function createSignals(source: Redis): Signals {
         listeners.delete(channel);
         subscriber?.unsubscribe(channel).catch(() => {});
       };
+    },
+    connected() {
+      return subscriber === undefined || subscriber.status === 'ready';
     },
     async close(deadline = monotonicNow() + QUIT_GRACE_MS) {
       // Do not queue QUIT behind a SUBSCRIBE that may never answer.

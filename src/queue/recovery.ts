@@ -9,8 +9,9 @@ import {
   type WorkflowRunWithoutData,
 } from '@workflow/world';
 import type { WorldContext } from '../context.js';
+import { NO_DIAGNOSTICS } from '../diagnostics.js';
 import { QUEUE_RECOVERY_LEASE } from '../lua/queue.js';
-import { evalScript, unwrapReply } from '../redis.js';
+import { evalScript, monotonicNow, unwrapReply } from '../redis.js';
 import { enqueueMessage } from './queue.js';
 
 /** Active runs one page of a sweep reads. */
@@ -45,6 +46,8 @@ export interface Recovery {
    * keeping its cursor for whoever sweeps next. Idempotent.
    */
   close(): Promise<void>;
+  /** When this process last finished a sweep (monotonic clock). */
+  lastSweptAt(): number | undefined;
 }
 
 /**
@@ -66,8 +69,10 @@ export function createRecovery(
   runs: Pick<Storage['runs'], 'list'>
 ): Recovery {
   const { config, keys, redis } = ctx;
+  const diagnostics = ctx.diagnostics ?? NO_DIAGNOSTICS;
   const logFailure = createLogLimiter();
   let closed = false;
+  let sweptAt: number | undefined;
   let timer: NodeJS.Timeout | undefined;
   let sweeping: Promise<SweepResult> | undefined;
 
@@ -222,6 +227,14 @@ export function createRecovery(
         warn('run recovery sweep failed', error);
         return { status: 'stopped', recovered: 0 };
       })
+      .then((result) => {
+        diagnostics.count('recovery.sweeps', { status: result.status });
+        if (result.recovered > 0) {
+          diagnostics.count('recovery.recovered', undefined, result.recovered);
+        }
+        if (result.status === 'swept') sweptAt = monotonicNow();
+        return result;
+      })
       .finally(() => {
         if (sweeping === current) sweeping = undefined;
       });
@@ -243,5 +256,6 @@ export function createRecovery(
       clearInterval(timer);
       await sweeping;
     },
+    lastSweptAt: () => sweptAt,
   };
 }

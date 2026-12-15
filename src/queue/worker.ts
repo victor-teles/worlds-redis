@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { WorkflowWorldError } from '@workflow/errors';
 import {
   createLogLimiter,
   isQueueAuthRefusal,
@@ -10,6 +11,7 @@ import {
   resolveQueueNamespace,
 } from '@workflow/world';
 import type { WorldContext } from '../context.js';
+import { type ConsumerState, NO_DIAGNOSTICS } from '../diagnostics.js';
 import {
   CLAIMED_FIELDS,
   QUEUE_ACK,
@@ -334,6 +336,8 @@ interface InFlight {
    * past this point has no authority left, however late a reply arrives.
    */
   deadline: number;
+  /** When it was claimed, by this process's monotonic clock. */
+  claimedAt: number;
   /** Fires at `deadline`: an event loop stalled past it is caught on return. */
   timer?: NodeJS.Timeout;
   ended?: Relinquished;
@@ -353,6 +357,8 @@ export interface Worker {
    * default: one visibility timeout past the drain deadline). Idempotent.
    */
   close(cleanupBy?: number): Promise<void>;
+  /** What `health()` reads: no I/O. */
+  state(): ConsumerState;
 }
 
 /**
@@ -373,6 +379,7 @@ export function createWorker(
   routePrefixes: () => readonly string[] = () => []
 ): Worker {
   const { config, keys, redis } = ctx;
+  const diagnostics = ctx.diagnostics ?? NO_DIAGNOSTICS;
   const prefix = keys.prefix;
   const transport = createHttpTransport();
   const probe = createLoopbackProbe();
@@ -401,6 +408,21 @@ export function createWorker(
   let renewing = false;
   let pumping: Promise<void> | undefined;
   let pumpAgain = false;
+  /** When a claim loop last got Redis's answer (monotonic). */
+  let lastClaimLoopAt: number | undefined;
+  /**
+   * When a renewal last succeeded (monotonic), moved forward by the time
+   * this process ran no delivery since: only time with a lease to renew
+   * counts. A heartbeat that keeps failing leaves it behind, however
+   * briefly a lost delivery is away before it is claimed again.
+   */
+  let lastRenewalAt: number | undefined;
+  /** Since when no delivery runs; `undefined` while one does. */
+  let idleSince: number | undefined;
+  /** The last claim loop found no prefix this process can deliver. */
+  let noTarget = false;
+  let subscribed = false;
+  let subscriptionFailures = 0;
   // A Redis outage fails every poll: one line, then one a minute.
   const logClaimFailure = createLogLimiter();
   const logRepairFailure = createLogLimiter();
@@ -496,7 +518,10 @@ export function createWorker(
     } catch (error) {
       if (!closing) {
         logRepairFailure(() =>
-          console.warn('[better-world-redis] queue index repair failed', error)
+          console.warn(
+            '[better-world-redis] queue index repair failed',
+            describeError(error)
+          )
         );
       }
     } finally {
@@ -588,6 +613,7 @@ export function createWorker(
       .catch((error) => {
         // close() drops claims Redis has not answered.
         if (closing) return;
+        diagnostics.count('queue.claim_loops', { result: 'failed' });
         logClaimFailure((failuresSinceLastLog) =>
           console.error('[better-world-redis] queue claim failed', {
             error: String(error),
@@ -650,6 +676,14 @@ export function createWorker(
         const due = text(reply[0]);
         nextDue = due === '' ? undefined : Number(due);
         const claimed = (reply.slice(1) as unknown[][]).map(parseClaimed);
+        lastClaimLoopAt = clock();
+        noTarget = deliverable !== 'all' && deliverable.length === 0;
+        diagnostics.count('queue.claim_loops', {
+          result: claimed.length > 0 ? 'claimed' : 'idle',
+        });
+        if (claimed.length > 0) {
+          diagnostics.count('queue.claimed', undefined, claimed.length);
+        }
         if (max > 0 && deliverable !== 'all') {
           // Give each busy prefix first choice in turn. Skip a whole empty
           // page when there are more registered prefixes than fit in Lua.
@@ -677,11 +711,24 @@ export function createWorker(
     }
   }
 
+  /** `lastRenewalAt` as of `now`, without the idle time up to it. */
+  function renewedAt(now: number): number | undefined {
+    if (lastRenewalAt === undefined || idleSince === undefined) {
+      return lastRenewalAt;
+    }
+    return Math.min(now, lastRenewalAt + Math.max(0, now - idleSince));
+  }
+
   function start(message: Claimed, claimedAt: number): void {
+    if (idleSince !== undefined) {
+      lastRenewalAt = renewedAt(claimedAt);
+      idleSince = undefined;
+    }
     const entry: InFlight = {
       message,
       controller: new AbortController(),
       deadline: claimedAt + visibilityMs,
+      claimedAt,
       settling: false,
       done: Promise.resolve(),
     };
@@ -693,13 +740,20 @@ export function createWorker(
           console.error('[better-world-redis] queue delivery failed', {
             queueName: message.queue,
             messageId: message.id,
-            error: String(error),
+            // This World's own errors name the script, never data. Others
+            // only by name and code: a JSON parse error quotes the body.
+            error:
+              error instanceof WorkflowWorldError
+                ? String(error)
+                : describeError(error),
           });
         }
       })
       .finally(() => {
         clearTimeout(entry.timer);
         inflight.delete(message.lease);
+        if (inflight.size === 0) idleSince = clock();
+        diagnostics.time('queue.delivery_time', clock() - claimedAt);
         kick();
       });
   }
@@ -748,6 +802,7 @@ export function createWorker(
     clearTimeout(entry.timer);
     entry.controller.abort();
     if (why === 'cancelled') return;
+    diagnostics.count('queue.lease_losses', { cause: why });
     console.warn(
       '[better-world-redis] queue delivery lost its lease: cancelled it and dropped its outcome; its message is delivered again',
       {
@@ -818,6 +873,9 @@ export function createWorker(
       options.lastError ?? '',
     ]);
     if (text(reply[0]) === 'requeued') {
+      diagnostics.count('queue.retries', {
+        reason: options.lastError ?? 'rescheduled',
+      });
       alertHold(entry.message, text(reply[1]), options.hold);
     }
   }
@@ -849,6 +907,7 @@ export function createWorker(
       Math.round(Math.max(fallbackDelayMs, EXHAUSTED_STEP_RETRY_DELAY_MS)),
     ]);
     if (text(reply[0]) === 'parked') {
+      diagnostics.count('queue.parks', { reason });
       console.error(
         '[better-world-redis] queue message parked: fix its target, then redrive it',
         {
@@ -864,6 +923,7 @@ export function createWorker(
       return;
     }
     if (text(reply[0]) === 'requeued') {
+      diagnostics.count('queue.retries', { reason: lastError });
       alertHold(message, text(reply[1]), options.hold);
     }
   }
@@ -876,6 +936,7 @@ export function createWorker(
     hold: string | undefined
   ): void {
     if (until === '' || !hold || hold === 'clear') return;
+    diagnostics.count('queue.target_pauses', { reason: hold });
     let log = holdAlerts.get(message.prefix);
     if (!log) {
       log = createLogLimiter();
@@ -1033,6 +1094,7 @@ export function createWorker(
               config.visibilityTimeoutMs,
             ]);
             if (text(reply[0]) !== 'rerun') return;
+            diagnostics.count('queue.reruns');
             // A re-run keeps the lease, renewed by the same script.
             extendLease(entry, sentAt);
             // Wakes were coalesced into this delivery: run the handler again
@@ -1069,7 +1131,9 @@ export function createWorker(
             message.singleOrchestrator &&
             message.handoffs < MAX_HANDOFFS
           ) {
-            await settle(QUEUE_HANDOFF, entry, []);
+            const reply = await settle(QUEUE_HANDOFF, entry, []);
+            if (text(reply[0]) === 'handoff')
+              diagnostics.count('queue.handoffs');
             return;
           }
           const seconds =
@@ -1226,6 +1290,7 @@ export function createWorker(
         );
       }
       const lost = new Set((await renewal).map(text));
+      lastRenewalAt = Math.max(lastRenewalAt ?? sentAt, sentAt);
       for (const entry of batch) {
         // Settled meanwhile: its lease is gone with it.
         if (inflight.get(entry.message.lease) !== entry) continue;
@@ -1242,14 +1307,17 @@ export function createWorker(
       const stop = await ctx.signals.subscribe(keys.wakeQueueChannel(), onWake);
       if (closing) return stop();
       unsubscribe = stop;
+      subscribed = true;
       // Cover the gap between the first claim and SUBSCRIBE becoming live.
       if (canTake()) advancePoll(Date.now() + 50);
     } catch (error) {
       if (closing) return;
+      subscriptionFailures++;
+      diagnostics.count('queue.subscription_failures');
       logSubscribeFailure(() =>
         console.warn(
           '[better-world-redis] queue subscription failed, polling',
-          error
+          describeError(error)
         )
       );
       subscriptionTimer = setTimeout(
@@ -1264,10 +1332,13 @@ export function createWorker(
     async start() {
       if (closing || started) return;
       started = true;
+      lastRenewalAt = clock();
+      idleSince = lastRenewalAt;
       heartbeatTimer = setInterval(
         () => {
           heartbeat().catch((error) => {
             if (stopping) return;
+            diagnostics.count('queue.renewal_failures');
             logHeartbeatFailure((failuresSinceLastLog) =>
               console.error('[better-world-redis] queue heartbeat failed', {
                 error: String(error),
@@ -1320,6 +1391,10 @@ export function createWorker(
         // visibility timeout; a lease it never answers for lapses.
         stopping = true;
         clearInterval(heartbeatTimer);
+        const cut = [...inflight.values()].filter(
+          (entry) => !entry.ended && !entry.settling
+        ).length;
+        if (cut > 0) diagnostics.count('queue.drain_timeouts', undefined, cut);
         const remaining = [...inflight.values()].map((entry) =>
           entry.settling
             ? entry.done
@@ -1329,6 +1404,27 @@ export function createWorker(
         transport.close();
       })();
       return closed;
+    },
+    state() {
+      const lastRenewalAt = renewedAt(clock());
+      let oldestClaimedAt: number | undefined;
+      for (const entry of inflight.values()) {
+        oldestClaimedAt = Math.min(
+          oldestClaimedAt ?? entry.claimedAt,
+          entry.claimedAt
+        );
+      }
+      return {
+        started,
+        polled: lastClaimLoopAt !== undefined,
+        activeDeliveries: inflight.size,
+        ...(lastClaimLoopAt !== undefined && { lastClaimLoopAt }),
+        ...(lastRenewalAt !== undefined && { lastRenewalAt }),
+        ...(oldestClaimedAt !== undefined && { oldestClaimedAt }),
+        subscribed: subscribed && ctx.signals.connected?.() !== false,
+        subscriptionFailures,
+        noTarget,
+      };
     },
   };
 }

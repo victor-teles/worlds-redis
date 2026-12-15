@@ -14,6 +14,7 @@ import { monotonicFactory } from 'ulid';
 import { decodeOptional } from '../codec.js';
 import { DEFAULT_DEPLOYMENT_ID, isStrictDeploymentId } from '../config.js';
 import type { WorldContext } from '../context.js';
+import type { ConsumerState } from '../diagnostics.js';
 import { badRequest } from '../errors.js';
 import { QUEUE_ENQUEUE } from '../lua/queue.js';
 import { writeWithReceipt } from '../operations.js';
@@ -252,7 +253,10 @@ export interface QueueHooks {
 export function createQueue(
   ctx: WorldContext,
   hooks: QueueHooks = {}
-): RedisQueue {
+): RedisQueue & {
+  /** This process's consumer, once started; for `health()`. */
+  consumerState(): ConsumerState | undefined;
+} {
   const targets = createTargets();
   const authKey = createQueueAuthKey(ctx);
   const routePrefixes = new Set<string>();
@@ -316,6 +320,10 @@ export function createQueue(
     },
     listParkedMessages: parked.list,
     redriveParkedMessage: parked.redrive,
+    consumerState() {
+      const state = worker.state();
+      return state.started ? state : undefined;
+    },
     async start() {
       // Creates the app's key if no process has yet, so this process's
       // route accepts deliveries from memory from the first one on.

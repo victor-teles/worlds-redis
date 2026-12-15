@@ -1,4 +1,17 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, existsSync, realpathSync } from 'node:fs';
+import {
+  cp,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { basename, dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   createFetcher,
   startServer,
@@ -18,6 +31,25 @@ import { uniquePrefix } from '../test/helpers.js';
  * the polling here does not add to it.
  *
  *   BENCH_RUNS=200 BENCH_WORLDS=redis,local pnpm bench
+ *
+ * `BENCH_DIAGNOSTICS=1` runs the Redis World with a diagnostics sink that
+ * only keeps each series' peak, to compare the same workload with
+ * diagnostics off and on; the peaks are saved with the results.
+ *
+ * `BENCH_MAX_INLINE_STEPS=0` makes the SDK send every step of a fan-out as
+ * a queue message instead of running some inline (its default is 3).
+ *
+ * `BENCH_FANOUT=1` adds a World-level comparison of fan-out publishing:
+ * the SDK's own `queueMessages` sends 1, 3, 16 and 64 step-shaped messages
+ * (64 as four parallel calls of 16, as the SDK splits a step dispatch)
+ * while this process consumes them, then measures delivery latency of
+ * `BENCH_FANOUT_PROBES` single sends while 64-wide fan-outs keep the
+ * worker busy. `BENCH_QUEUE_BATCH=0` hides the World's `queueBatch` from
+ * the SDK, in both tests, to compare against concurrent `queue` calls.
+ *
+ * This World does not implement `queueBatch`: a batched enqueue script was
+ * measured with these tests and withheld (see the README's performance
+ * notes). The switches stay to measure a build that offers the method.
  */
 
 const RUNS = Number(process.env.BENCH_RUNS ?? 200);
@@ -26,6 +58,12 @@ const ONLY = process.env.BENCH_SCENARIOS?.split(',');
 const INVOKE_CONCURRENCY = 32;
 const SERIAL_SAMPLES = Number(process.env.BENCH_SERIAL_SAMPLES ?? 10);
 const PROCESSES = Number(process.env.BENCH_PROCESSES ?? 1);
+const DIAGNOSTICS = process.env.BENCH_DIAGNOSTICS === '1';
+const MAX_INLINE_STEPS = process.env.BENCH_MAX_INLINE_STEPS;
+const FANOUT = process.env.BENCH_FANOUT === '1';
+const FANOUT_ROUNDS = Number(process.env.BENCH_FANOUT_ROUNDS ?? 200);
+const FANOUT_PROBES = Number(process.env.BENCH_FANOUT_PROBES ?? 1000);
+const QUEUE_BATCH = process.env.BENCH_QUEUE_BATCH !== '0';
 
 interface Scenario {
   name: string;
@@ -56,6 +94,13 @@ const SCENARIOS: Scenario[] = [
     workflow: 'parallelStepsWorkflow',
     args: [],
     steps: 2,
+  },
+  {
+    name: '3 fan-outs of 5 steps',
+    file: 'workflows/inline-execution.ts',
+    workflow: 'threeBatchesOfFiveWorkflow',
+    args: [],
+    steps: 15,
   },
   {
     name: '15 sequential steps',
@@ -122,6 +167,69 @@ async function redisCounters(redis: Redis) {
 
 const results: Result[] = [];
 
+/**
+ * A world module that wraps `world` (a path the test server loads) without
+ * `queueBatch`, so the SDK publishes a fan-out as concurrent `queue` calls.
+ */
+async function singleSendWorld(world: string): Promise<string> {
+  const built = pathToFileURL(resolve(world)).href;
+  const file = resolve(`.bench/single-send-world-${Date.now()}.mjs`);
+  await mkdir('.bench', { recursive: true });
+  await writeFile(
+    file,
+    `import { createWorld as create } from ${JSON.stringify(built)};
+export * from ${JSON.stringify(built)};
+export function createWorld(options) {
+  const { queueBatch: _, ...world } = create(options);
+  return world;
+}
+export default createWorld;
+`
+  );
+  return file;
+}
+
+/** Per diagnostics series, its peak value, from every server process. */
+const diagnosticPeaks: Record<string, number> = {};
+
+/**
+ * A world module that wraps the built World with a sink keeping each
+ * series' peak in `out` (rewritten on each batch). The test server loads
+ * it by path, as it loads `./dist/index.js`.
+ */
+async function diagnosticsWorld(out: string): Promise<string> {
+  const built = pathToFileURL(resolve('dist/index.js')).href;
+  const file = resolve(`.bench/diagnostics-world-${Date.now()}.mjs`);
+  await mkdir('.bench', { recursive: true });
+  await writeFile(
+    file,
+    `import { writeFileSync } from 'node:fs';
+import { createWorld as create } from ${JSON.stringify(built)};
+export * from ${JSON.stringify(built)};
+const peaks = {};
+export function createWorld(options = {}) {
+  return create({
+    ...options,
+    diagnostics: {
+      flushIntervalMs: 1000,
+      sampleIntervalMs: 5000,
+      sink(batch) {
+        for (const s of batch) {
+          const key = s.name + JSON.stringify(s.labels);
+          const value = s.kind === 'timing' ? s.max : s.value;
+          peaks[key] = Math.max(peaks[key] ?? 0, value);
+        }
+        writeFileSync(${JSON.stringify(out)} + '.' + process.pid, JSON.stringify(peaks));
+      },
+    },
+  });
+}
+export default createWorld;
+`
+  );
+  return file;
+}
+
 function percentile(sorted: number[], p: number): number {
   if (sorted.length === 0) return Number.NaN;
   const i = Math.min(
@@ -168,7 +276,9 @@ async function runScenario(
   while (pending.size > 0) {
     if (Date.now() > deadline)
       throw new Error(`${pending.size} runs did not finish`);
-    await sleep(250);
+    // One run at a time is polled often: its latency comes from the run
+    // record, so this only shortens the wait.
+    await sleep(count === 1 ? 20 : 250);
     const ids = [...pending];
     for (let i = 0; i < ids.length; i += 25) {
       await Promise.all(
@@ -293,14 +403,28 @@ async function roundTripsPerRun(
 
 for (const world of WORLDS) {
   test(`throughput: ${world} world`, { timeout: 60 * 60_000 }, async () => {
-    const target = world === 'redis' ? './dist/index.js' : world;
+    const peaksFile = resolve(`.bench/diagnostics-peaks-${Date.now()}`);
+    const redisWorld = DIAGNOSTICS
+      ? await diagnosticsWorld(peaksFile)
+      : './dist/index.js';
+    const target =
+      world !== 'redis'
+        ? world
+        : QUEUE_BATCH
+          ? redisWorld
+          : await singleSendWorld(redisWorld);
     // Every process shares one prefix: any of them may deliver any message.
     const prefix = uniquePrefix('bench');
     const servers = await Promise.all(
       Array.from({ length: world === 'redis' ? PROCESSES : 1 }, () =>
         startServer({
           world: target,
-          env: { WORKFLOW_REDIS_KEY_PREFIX: prefix },
+          env: {
+            WORKFLOW_REDIS_KEY_PREFIX: prefix,
+            ...(MAX_INLINE_STEPS !== undefined && {
+              WORKFLOW_MAX_INLINE_STEPS: MAX_INLINE_STEPS,
+            }),
+          },
         }).then(createFetcher)
       )
     );
@@ -354,8 +478,418 @@ for (const world of WORLDS) {
       expect(result.failed).toBe(0);
     }
     redis.disconnect();
+    if (world === 'redis' && DIAGNOSTICS) {
+      // One file per server process: the sink flushes once a second.
+      await sleep(1_500);
+      const name = basename(peaksFile);
+      for (const file of await readdir('.bench')) {
+        if (!file.startsWith(`${name}.`)) continue;
+        const peaks = JSON.parse(
+          await readFile(`.bench/${file}`, 'utf8')
+        ) as Record<string, number>;
+        for (const [key, value] of Object.entries(peaks)) {
+          diagnosticPeaks[key] = Math.max(diagnosticPeaks[key] ?? 0, value);
+        }
+      }
+    }
   });
 }
+
+interface FanoutResult {
+  scenario: string;
+  /** `queueBatch` when the World offers it, else concurrent `queue` calls. */
+  send: string;
+  messages: number;
+  /** Time for the SDK's publish call(s) of one fan-out to settle, in ms. */
+  publishP50?: number;
+  publishP95?: number;
+  /** Publish start to the first handler starting (time to first step). */
+  firstP50?: number;
+  /** Publish start to the last handler starting (full fan-out latency). */
+  completeP50?: number;
+  completeP95?: number;
+  /** Message creation to its handler starting, in ms. */
+  deliveryP50?: number;
+  deliveryP95?: number;
+  deliveryP99?: number;
+  /** Redis commands, every client together, per message. */
+  commandsPerMessage?: number;
+  /** Redis CPU (user + sys) per message, in µs. */
+  redisCpuUsPerMessage?: number;
+}
+
+const fanoutResults: FanoutResult[] = [];
+
+/** The installed SDK's `queueMessages`, as its runtime publishes a fan-out. */
+async function sdkQueueMessages(): Promise<
+  (
+    world: unknown,
+    queueName: string,
+    messages: { message: unknown; opts?: unknown }[]
+  ) => Promise<void>
+> {
+  const workflow = realpathSync(resolve('node_modules/workflow'));
+  const helpers = createRequire(join(workflow, 'package.json')).resolve(
+    '@workflow/core/runtime/helpers'
+  );
+  return (await import(pathToFileURL(helpers).href)).queueMessages;
+}
+
+const round = (n: number) => Math.round(n * 100) / 100;
+const sorted = (values: number[]) => [...values].sort((a, b) => a - b);
+
+test.runIf(FANOUT && WORLDS.includes('redis'))(
+  'queue fan-out: redis world',
+  { timeout: 30 * 60_000 },
+  async () => {
+    const queueMessages = await sdkQueueMessages();
+    const built = await import(pathToFileURL(resolve('dist/index.js')).href);
+    const world = built.createWorld({
+      url: inject('redisUrl'),
+      keyPrefix: uniquePrefix('fanout'),
+    });
+    // Without `queueBatch` the SDK falls back to concurrent `queue` calls.
+    const sdkWorld = QUEUE_BATCH ? world : { ...world, queueBatch: undefined };
+    const send =
+      typeof sdkWorld.queueBatch === 'function' ? 'queueBatch' : 'queue';
+    const queueName = '__wkf_workflow_bench';
+    const probeLatencies: number[] = [];
+    let sent = 0;
+    let deliveries = 0;
+    let firstAt: number | undefined;
+    let lastAt = 0;
+    let waiter: (() => void) | undefined;
+    world.registerHandler(
+      '__wkf_workflow_',
+      world.createQueueHandler(
+        '__wkf_workflow_',
+        async (message: { kind: string }, meta: { createdAt?: Date }) => {
+          const now = performance.now();
+          if (message.kind === 'probe') {
+            probeLatencies.push(
+              Date.now() - (meta.createdAt?.getTime() ?? Date.now())
+            );
+          } else {
+            firstAt ??= now;
+            lastAt = now;
+          }
+          if (++deliveries >= sent) waiter?.();
+        }
+      )
+    );
+    await world.start();
+    const redis = new Redis(inject('redisUrl'));
+    const info = await redis.info('server');
+    const version = /^redis_version:(\S+)/m.exec(info)?.[1];
+
+    /** Waits until every message sent so far was delivered. */
+    const drained = () =>
+      new Promise<void>((done, fail) => {
+        if (deliveries >= sent) return done();
+        const timer = setTimeout(
+          () => fail(new Error('not delivered')),
+          60_000
+        );
+        waiter = () => {
+          clearTimeout(timer);
+          waiter = undefined;
+          done();
+        };
+      });
+
+    /**
+     * One fan-out of `width` step-shaped messages, split as the SDK splits
+     * a step dispatch, to its last delivery. Replies its timings.
+     */
+    const fanout = async (width: number) => {
+      const runId = `wrun_${uniquePrefix('r').slice(-26).toUpperCase()}`;
+      const messages = Array.from({ length: width }, (_, i) => ({
+        message: {
+          kind: 'fanout',
+          runId,
+          stepId: `step_${i}`,
+          stepName: 'step//./workflows/bench//add',
+          traceCarrier: {},
+          requestedAt: new Date(),
+          runContext: { workflowName: 'bench', deploymentId: 'redis' },
+        },
+        opts: {
+          idempotencyKey: `${runId}:step_${i}`,
+          retentionSeconds: 3600,
+        },
+      }));
+      firstAt = undefined;
+      sent += width;
+      const started = performance.now();
+      const calls: Promise<void>[] = [];
+      for (let i = 0; i < width; i += 16) {
+        calls.push(
+          queueMessages(sdkWorld, queueName, messages.slice(i, i + 16))
+        );
+      }
+      await Promise.all(calls);
+      const published = performance.now();
+      await drained();
+      return {
+        publish: published - started,
+        first: (firstAt ?? lastAt) - started,
+        complete: lastAt - started,
+      };
+    };
+
+    for (const width of [1, 3, 16, 64]) {
+      for (let i = 0; i < 20; i++) await fanout(width);
+      await redis.config('RESETSTAT');
+      const before = await redisCounters(redis);
+      const rounds = [];
+      for (let i = 0; i < FANOUT_ROUNDS; i++) rounds.push(await fanout(width));
+      const after = await redisCounters(redis);
+      const publish = sorted(rounds.map((r) => r.publish));
+      const first = sorted(rounds.map((r) => r.first));
+      const complete = sorted(rounds.map((r) => r.complete));
+      const messages = width * FANOUT_ROUNDS;
+      const result: FanoutResult = {
+        scenario: `fan-out of ${width}`,
+        send,
+        messages,
+        publishP50: round(percentile(publish, 50)),
+        publishP95: round(percentile(publish, 95)),
+        firstP50: round(percentile(first, 50)),
+        completeP50: round(percentile(complete, 50)),
+        completeP95: round(percentile(complete, 95)),
+        // Less this process's own INFO and RESETSTAT calls.
+        commandsPerMessage: round(
+          (after.commands - before.commands - 2) / messages
+        ),
+        redisCpuUsPerMessage: round(
+          ((after.cpuMs - before.cpuMs) * 1000) / messages
+        ),
+      };
+      fanoutResults.push(result);
+      console.log(JSON.stringify({ redis: version, ...result }));
+    }
+
+    // Claim latency on a busy worker: single sends every 10 ms while
+    // 64-wide fan-outs, each sent once the last one was delivered, keep
+    // this process's consumer busy without building a backlog.
+    let busy = true;
+    const load = (async () => {
+      while (busy) await fanout(64);
+    })();
+    const probes = FANOUT_PROBES;
+    for (let i = 0; i < probes; i++) {
+      sent++;
+      await world.queue(queueName, { kind: 'probe' });
+      await sleep(10);
+    }
+    busy = false;
+    await load;
+    await drained();
+    const probe = sorted(probeLatencies);
+    const result: FanoutResult = {
+      scenario: 'single sends, busy worker',
+      send,
+      messages: probes,
+      deliveryP50: percentile(probe, 50),
+      deliveryP95: percentile(probe, 95),
+      deliveryP99: percentile(probe, 99),
+    };
+    fanoutResults.push(result);
+    console.log(JSON.stringify({ redis: version, ...result }));
+    redis.disconnect();
+    await world.close();
+  }
+);
+
+/**
+ * `BENCH_FANOUT_SERVER=1`: an end-to-end A/B of `queueBatch` on fan-out
+ * workflows. `bench/fanout/workflows/fanout.ts` is built with the SDK's
+ * `wf build` into `.bench/fanout-server/`, next to a copy of
+ * `@workflow/world-testing`'s server, so a 64-wide fan-out runs through the
+ * real runtime. Two servers share one Redis under their own prefixes:
+ * A without `queueBatch`, B with it. Serial runs alternate A B B A run by
+ * run; blocks of runs started together alternate A B B A block by block.
+ * Every sample is appended to `BENCH_AB_OUT` as one JSON line.
+ */
+const AB = process.env.BENCH_FANOUT_SERVER === '1';
+const AB_OUT = process.env.BENCH_AB_OUT ?? resolve('.bench/fanout-ab.jsonl');
+const AB_WORKLOADS = (process.env.BENCH_AB_WORKLOADS ?? 'wide,15,1').split(',');
+const AB_METRICS = (process.env.BENCH_AB_METRICS ?? 'serial,throughput').split(
+  ','
+);
+const AB_WARMUP = Number(process.env.BENCH_AB_WARMUP ?? 30);
+const AB_SERIAL = Number(process.env.BENCH_AB_SERIAL ?? 400);
+const AB_BLOCKS = Number(process.env.BENCH_AB_BLOCKS ?? 20);
+const AB_BLOCK_RUNS = Number(process.env.BENCH_AB_BLOCK_RUNS ?? 200);
+
+const AB_FILE = 'workflows/fanout.ts';
+const AB_SCENARIOS: Record<string, Scenario> = {
+  wide: {
+    name: 'fan-out of 64',
+    file: AB_FILE,
+    workflow: 'wideFanOutWorkflow',
+    args: [],
+    steps: 64,
+  },
+  '15': {
+    name: '3 fan-outs of 5',
+    file: AB_FILE,
+    workflow: 'threeBatchesOfFiveWorkflow',
+    args: [],
+    steps: 15,
+  },
+  '1': {
+    name: '1 step',
+    file: AB_FILE,
+    workflow: 'addition',
+    args: [1, 2],
+    steps: 1,
+  },
+};
+
+/**
+ * Builds the fan-out server once: the bench workflows compiled by `wf
+ * build`, served by a copy of `@workflow/world-testing`'s server code, whose
+ * `startServer` starts that copy. Replies its `util.mjs`.
+ */
+async function fanoutServer(): Promise<{
+  startServer: typeof startServer;
+  createFetcher: typeof createFetcher;
+}> {
+  const dir = resolve('.bench/fanout-server');
+  const util = join(dir, 'dist/src/util.mjs');
+  if (!existsSync(join(dir, 'dist/.well-known/workflow/v1/flow.mjs'))) {
+    const testing = realpathSync(
+      resolve('node_modules/@workflow/world-testing')
+    );
+    await rm(dir, { recursive: true, force: true });
+    await mkdir(join(dir, 'workflows'), { recursive: true });
+    await cp(resolve('bench/fanout/workflows'), join(dir, 'workflows'), {
+      recursive: true,
+    });
+    await cp(join(testing, 'dist/src'), join(dir, 'dist/src'), {
+      recursive: true,
+    });
+    await writeFile(
+      join(dir, 'package.json'),
+      '{ "private": true, "type": "module" }\n'
+    );
+    // The server's own dependencies, as its package resolves them.
+    await symlink(dirname(dirname(testing)), join(dir, 'node_modules'));
+    execFileSync(resolve('node_modules/.bin/wf'), ['build'], {
+      cwd: dir,
+      stdio: 'inherit',
+    });
+    const built = join(dir, '.well-known/workflow/v1');
+    for (const file of [
+      'flow.mjs',
+      'webhook.mjs',
+      '__step_registrations.mjs',
+      'manifest.json',
+    ]) {
+      await cp(
+        join(built, file),
+        join(dir, 'dist/.well-known/workflow/v1', file)
+      );
+    }
+  }
+  return import(pathToFileURL(util).href);
+}
+
+test.runIf(AB)(
+  'fan-out A/B: redis world',
+  { timeout: 4 * 60 * 60_000 },
+  async () => {
+    const testing = await fanoutServer();
+    const redis = new Redis(inject('redisUrl'));
+    const version = /^redis_version:(\S+)/m.exec(
+      await redis.info('server')
+    )?.[1];
+    const inline = MAX_INLINE_STEPS ?? 'default';
+    const start = async (world: string) =>
+      testing.createFetcher(
+        await testing.startServer({
+          world,
+          env: {
+            WORKFLOW_REDIS_KEY_PREFIX: uniquePrefix('ab'),
+            ...(MAX_INLINE_STEPS !== undefined && {
+              WORKFLOW_MAX_INLINE_STEPS: MAX_INLINE_STEPS,
+            }),
+          },
+        })
+      );
+    const built = await import(pathToFileURL(resolve('dist/index.js')).href);
+    const probe = built.createWorld({
+      url: inject('redisUrl'),
+      keyPrefix: uniquePrefix('ab-probe'),
+    });
+    const offered = typeof probe.queueBatch === 'function';
+    await probe.close();
+    if (!offered) {
+      throw new Error(
+        'dist has no queueBatch: A and B would run the same code. Build a World that offers it first.'
+      );
+    }
+    const servers = {
+      A: await start(await singleSendWorld('./dist/index.js')),
+      B: await start('./dist/index.js'),
+    };
+    // Continues a sequence another run of this test started.
+    let seq = Number(process.env.BENCH_AB_SEQ0 ?? 0);
+    const record = (row: Record<string, unknown>) =>
+      appendFileSync(
+        AB_OUT,
+        `${JSON.stringify({ redis: version, inline, ...row, seq: seq++, at: Date.now() })}\n`
+      );
+    /** A B B A, repeated. */
+    const modeAt = (i: number) => (i % 4 === 0 || i % 4 === 3 ? 'A' : 'B');
+
+    for (const workload of AB_WORKLOADS) {
+      const scenario = AB_SCENARIOS[workload]!;
+      if (AB_METRICS.includes('serial')) {
+        for (let i = 0; i < 2 * AB_WARMUP; i++) {
+          await runScenario('redis', servers[modeAt(i)], scenario, 1);
+        }
+        for (let i = 0; i < 2 * AB_SERIAL; i++) {
+          const mode = modeAt(i);
+          const r = await runScenario('redis', servers[mode], scenario, 1);
+          record({
+            workload,
+            metric: 'serial_ms',
+            mode,
+            value: r.p50,
+            ...(r.failed > 0 && { failed: true }),
+          });
+        }
+      }
+      if (AB_METRICS.includes('throughput')) {
+        for (let i = 0; i < 2 * AB_BLOCKS; i++) {
+          const mode = modeAt(i);
+          const before = await redisCounters(redis);
+          const r = await runScenario(
+            'redis',
+            servers[mode],
+            scenario,
+            AB_BLOCK_RUNS
+          );
+          const after = await redisCounters(redis);
+          record({
+            workload,
+            metric: 'runs_per_s',
+            mode,
+            value: r.runsPerSec,
+            // Context only: both servers' idle polling is included.
+            commandsPerRun: Math.round(
+              (after.commands - before.commands) / AB_BLOCK_RUNS
+            ),
+            ...(r.failed > 0 && { failed: true, failedRuns: r.failed }),
+          });
+        }
+      }
+    }
+    redis.disconnect();
+  }
+);
 
 test('report', () => {
   console.table(
@@ -377,11 +911,24 @@ test('report', () => {
     if (r.roundTrips) console.log(r.scenario, r.roundTrips);
     if (r.redisTime) console.log(r.scenario, r.redisTime);
   }
+  if (fanoutResults.length > 0) console.table(fanoutResults);
+  if (DIAGNOSTICS) console.log('diagnostics peaks', diagnosticPeaks);
   return (async () => {
     await mkdir('.bench', { recursive: true });
     await writeFile(
       `.bench/workflows-${new Date().toISOString().replace(/[:.]/g, '')}.json`,
-      `${JSON.stringify({ runs: RUNS, results }, null, 2)}\n`
+      `${JSON.stringify(
+        {
+          runs: RUNS,
+          diagnostics: DIAGNOSTICS,
+          maxInlineSteps: MAX_INLINE_STEPS,
+          results,
+          ...(fanoutResults.length > 0 && { fanoutResults }),
+          ...(DIAGNOSTICS && { diagnosticPeaks }),
+        },
+        null,
+        2
+      )}\n`
     );
   })();
 });

@@ -69,6 +69,7 @@ the defaults.
 | `WORKFLOW_REDIS_DEPLOYMENT_ROUTING`         | `deploymentRouting`         | `shared`                 | `strict`: workers claim only their own deployment's messages. See [deployments](#deployments)           |
 | `WORKFLOW_REDIS_RECOVERY_INTERVAL_MS`       | `recoveryIntervalMs`        | `60000`                  | Period of the background recovery sweep; `0` turns it off. See [recovery](#recovery-of-lost-wakes)      |
 | `WORKFLOW_REDIS_RECOVERY_GRACE_MS`          | `recoveryGraceMs`           | `15000`                  | How old uncovered work must be before a sweep wakes its run                                             |
+| —                                           | `diagnostics`               | off                      | Opt-in signal sink and health sampling. See [health and diagnostics](#health-and-diagnostics)           |
 | `WORKFLOW_REDIS_ENCRYPTION_SCHEDULE`        | `encryption.schedule`       | off                      | Run encryption key schedule (JSON). See [run encryption](#run-encryption)                               |
 | `WORKFLOW_REDIS_ENCRYPTION_SCHEDULE_SHA256` | `encryption.scheduleSha256` | —                        | The schedule's pinned digest                                                                            |
 | `WORKFLOW_REDIS_ENCRYPTION_KEYS`            | `encryption.keys`           | —                        | Secret ring (JSON: version id → base64). Server-side secret store only                                  |
@@ -107,7 +108,9 @@ Run encryption keys (`getEncryptionKeyForRun`) are opt-in; see
 [run encryption](#run-encryption).
 
 Not implemented: `events.createBatch`, `queueBatch`, `invoke`,
-`experimental_hold`, `events.subscribe`, `cancelMany`, analytics.
+`experimental_hold`, `events.subscribe`, `cancelMany`, analytics. Without
+`queueBatch` the SDK publishes a fan-out as concurrent `queue` calls; see
+[performance](#performance) for why it stays that way.
 
 ## Operational requirements
 
@@ -151,7 +154,8 @@ Not implemented: `events.createBatch`, `queueBatch`, `invoke`,
   environments' limits apart.
 - **Memory.** Runs, events and streams stay in Redis until deleted. Size the
   instance for the retained history and set `maxmemory-policy noeviction`:
-  an evicted key is lost data.
+  an evicted key is lost data. [`health()`](#health-and-diagnostics)
+  reports the policy, headroom and evictions.
 
 ### Queue polling and upgrades
 
@@ -580,6 +584,211 @@ delivery or the event loop stalls longer than the visibility timeout.
 Raise `visibilityTimeoutMs` or find the stall. The message is delivered
 again once its lease lapses, so work the cancelled delivery did may
 repeat.
+
+### Health and diagnostics
+
+`world.health()` answers whether this process is alive and ready, how far
+its queue is behind, and how much pressure Redis is under. It reads only:
+one script that runs with the `no-writes` flag, plus `INFO`. It starts no
+consumer, opens no listener and never throws. What Redis does not answer
+within 2 seconds, or refuses, comes back unknown.
+
+```ts
+// Your own routes, behind the app's own access control.
+app.get('/livez', async (_req, res) => {
+  res.sendStatus((await world.health()).live ? 200 : 503);
+});
+app.get('/readyz', async (_req, res) => {
+  res.sendStatus((await world.health()).ready ? 200 : 503);
+});
+```
+
+**Flags** (`health.flags`) hold independently, so concurrent faults stay
+visible:
+
+| Flag             | Holds when                                                                                                    |
+| ---------------- | ------------------------------------------------------------------------------------------------------------- |
+| `closed`         | `close()` finished                                                                                            |
+| `draining`       | `close()` runs                                                                                                |
+| `disconnected`   | The command connection did not answer the snapshot script                                                     |
+| `starting`       | Consumers started, but no claim loop has finished yet                                                         |
+| `pubsubDegraded` | Wakes are not subscribed (failed `SUBSCRIBE`, or the subscriber connection is down). Polling still claims     |
+| `noTarget`       | The last claim loop found nothing to deliver to: no base URL or registered handler, or an unreachable app     |
+| `pollStale`      | No claim loop got an answer for `2 × pollIntervalMs + 5 s`                                                    |
+| `renewalStale`   | Deliveries are active and no lease renewal succeeded for a full `visibilityTimeoutMs` of time with a delivery |
+
+`live` is false once closed, or when the claim loop or the renewals stall
+while Redis still answers: a restart helps then. An unreachable Redis does
+not fail liveness, because a restart does not bring it back. `ready`:
+
+- A **producer** (`skipWorkers`, or a process whose consumers have not
+  started yet) is ready when the command connection answers and the World
+  is not closing.
+- A **consumer** also needs a target, fresh polling, timely renewals and no
+  `starting` flag. `pubsubDegraded` alone does not make it unready.
+
+**Consumer** (`health.consumer`, once this process's consumers started;
+ages by this process's monotonic clock, in ms): `activeDeliveries`,
+`workerConcurrency`, `lastClaimLoopAgeMs`, `lastRenewalAgeMs`,
+`oldestDeliveryAgeMs`, `subscribed`, `subscriptionFailures` and
+`lastRecoveryAgeMs` (this process's last finished recovery sweep). A long
+`oldestDeliveryAgeMs` with fresh renewals is a long-running step, not a
+lost lease. `lastRenewalAgeMs` counts only time with a delivery: it does
+not grow while the consumer is idle, and it keeps growing while renewals
+fail, also across a lost delivery that is claimed again.
+
+**Queue** (`health.queue`, from one script; absent when Redis did not
+answer):
+
+| Field                               | Meaning                                                                                                                        |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `eligible`                          | Messages due now that this process may claim: every deployment's under shared routing, only its own under `strict`             |
+| `oldestEligibleAgeMs`               | How long the oldest eligible message has been due, by Redis `TIME`. `0` when nothing is eligible, so future timers never count |
+| `scheduled`                         | Due later: delayed sends, retries and messages of a paused target                                                              |
+| `inflight`, `expiredLeases`         | Leased messages (any process), and leases past expiry that no claim has returned yet                                           |
+| `parked`, `oldestParkedAgeMs`       | Parked messages, and the oldest parking among the first 100 by id (`oldestParkedExact` says whether that was all of them)      |
+| `gateDrains`                        | Runs whose gate still releases waiting messages                                                                                |
+| `recoverySweeping`                  | A process holds the shared [recovery](#recovery-of-lost-wakes) sweep                                                           |
+| `cleanupBacklog`, `cleanupLagMs`    | Finished runs whose waits and hooks are still being released, and how long the oldest has waited                               |
+| `expireLagMs`, `purgeLagMs`         | How late the oldest retained hook expiry and payload purge are. These indexes use the World clock, as does `checkedAt`         |
+| `clockSkewMs`, `clockUncertaintyMs` | Redis `TIME` minus this process's clock, ± half the round trip                                                                 |
+
+Messages waiting behind their run's gate (`gated`, `pending`) are not
+counted: no index holds them without a scan. `gateDrains` and the
+`queue.reruns` and `queue.handoffs` counters show gate activity instead.
+
+**Redis** (`health.redis`, from `INFO`; `CONFIG GET maxmemory-policy`
+only when `INFO` lacks the policy; never `CONFIG SET`):
+
+- `info`: `ok`, `denied` (the user may not run `INFO`, `NOPERM`) or
+  `unavailable`. Every field below is absent when unknown.
+- `usedMemoryBytes`, `maxMemoryBytes`, `headroomBytes`. A `maxmemory` of
+  `0` means Redis sets no limit of its own: the host's memory or the
+  provider's plan is the limit, so `headroomBytes` is absent. Watch the
+  host or provider memory metric instead.
+- `evictionPolicy` and `evictionPolicyStatus`: `safe` (`noeviction`),
+  `unsafe` (any other policy) or `unknown`.
+- `evictedKeys` since Redis started and `evictedSinceLastSample`: any
+  eviction is lost data.
+- `aofEnabled` and `persistenceFailing` (the last RDB save or AOF write
+  failed).
+- `role` (`primary` or `replica`), `connectedReplicas`,
+  `replicaLagSeconds` (the largest lag a primary lists, in whole seconds)
+  and, on a replica, `primaryLinkUp`.
+
+Replication lag is absent on a standalone primary and on providers that
+replicate outside `INFO` (many managed services hide replicas, or refuse
+`INFO` and `CONFIG` to application users). Read the provider's own memory,
+eviction, persistence and replication-lag metrics then; `info: 'denied'`
+and `evictionPolicyStatus: 'unknown'` say that this fallback is needed.
+
+**Sampling cost.** One `health()` call sends one `EVALSHA` (a few `ZCOUNT`,
+`ZRANGE` and `ZCARD` calls, `TIME`, and at most 100 `HGET` for parked
+messages) and, at most every 5 seconds, one `INFO` (calls in between reuse
+the last one). On Redis 8.2.3 over loopback, with 1,000 eligible and 1,000
+delayed messages, the script took 17 µs of Redis time per call
+(`INFO commandstats`) and `health()` 0.06 ms at the median (0.11 ms p95)
+with `INFO` reused. One `INFO` reply was 5.8 KB.
+
+#### Diagnostics sink
+
+Pass `diagnostics` to receive signals; without it the World records
+nothing and starts no timer. A sink is code, so there is no environment
+variable.
+
+```ts
+createWorld({
+  diagnostics: {
+    sink(batch) {
+      for (const s of batch) metrics.record(s.name, s.value, s.labels);
+    },
+    flushIntervalMs: 10_000, // default
+    sampleIntervalMs: 60_000, // default; 0 turns sampling off
+  },
+});
+```
+
+- **Batches.** Signals coalesce per series and reach the sink every
+  `flushIntervalMs`, on one unref'd timer that the first signal starts and
+  `close()` stops. A `counter` carries its increments since the previous
+  batch, a `gauge` its latest value, a `timing` the sum (`value`), `count`
+  and `max` of its observations, in milliseconds.
+- **Isolation.** The sink runs outside every delivery. If it throws or
+  rejects, `diagnostics.sink_failures` counts it. While a returned promise
+  is pending, no other batch is sent and signals keep coalescing; at most
+  256 series wait, and signals for new series beyond that are counted in
+  `diagnostics.dropped`. `health().diagnostics` reports both and
+  `sinkPending`.
+- **Sampling.** Every `sampleIntervalMs` a used World runs `health()` and
+  records it as the gauges below.
+- **Allowlist.** Every name, unit and label value is fixed
+  (`DIAGNOSTIC_METRICS`, exported). A value outside its list becomes
+  `other`. Run ids, message ids, queue names, prefixes, URLs, payloads,
+  tokens and error text never appear.
+
+| Signal                                                      | Kind, unit         | Labels                                                                                                                              |
+| ----------------------------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `queue.claim_loops`                                         | counter            | `result`: `claimed`, `idle`, `failed`                                                                                               |
+| `queue.claimed`, `queue.reruns`, `queue.handoffs`           | counter            | —                                                                                                                                   |
+| `queue.retries`, `queue.target_pauses`                      | counter            | `reason`: a [failure reason](#delivery-failures-and-parked-messages); `rescheduled` is a handler asking to run later, not a failure |
+| `queue.lease_losses`                                        | counter            | `cause`: `lost`, `overdue`                                                                                                          |
+| `queue.parks`                                               | counter            | `reason`: a park reason                                                                                                             |
+| `queue.redrives`                                            | counter            | `status`: a redrive status                                                                                                          |
+| `queue.drain_timeouts`                                      | counter            | — (deliveries still running when `close()` stopped draining)                                                                        |
+| `queue.subscription_failures`, `queue.renewal_failures`     | counter            | —                                                                                                                                   |
+| `queue.delivery_time`                                       | timing, ms         | — (claim to settle, this process's clock)                                                                                           |
+| `redis.script_calls`                                        | counter            | `script`: the script's fixed name; `result`: `ok`, `error`                                                                          |
+| `redis.script_time`, `redis.script_reloads`                 | timing ms, counter | `script`. A `NOSCRIPT` resend is one call and one reload                                                                            |
+| `recovery.sweeps`, `recovery.recovered`                     | counter            | `status` (sweeps): `swept`, `busy`, `later`, `lost`, `stopped`                                                                      |
+| `maintenance.pages`, `maintenance.removed`                  | counter            | `task`: `cleanup`, `expire`, `backfill`, `purge`                                                                                    |
+| `maintenance.failures`                                      | counter            | —                                                                                                                                   |
+| `health.live`, `health.ready`                               | gauge, flag (1/0)  | —                                                                                                                                   |
+| `queue.depth`                                               | gauge, count       | `state`: `eligible`, `scheduled`, `inflight`, `expired_leases`, `parked`                                                            |
+| `queue.oldest_eligible_age`, `queue.oldest_parked_age`      | gauge, ms          | —                                                                                                                                   |
+| `queue.active_deliveries`, `queue.oldest_delivery_age`      | gauge, count / ms  | —                                                                                                                                   |
+| `maintenance.lag`                                           | gauge, ms          | `task`: `cleanup`, `expire`, `purge`                                                                                                |
+| `redis.memory_used`, `redis.memory_max`                     | gauge, bytes       | —                                                                                                                                   |
+| `redis.evicted_keys`                                        | counter            | — (since the previous sample)                                                                                                       |
+| `redis.replica_lag`                                         | gauge, s           | —                                                                                                                                   |
+| `redis.clock_skew`                                          | gauge, ms          | —                                                                                                                                   |
+| `redis.eviction_policy_unsafe`, `redis.persistence_failing` | gauge, flag        | — (absent when unknown)                                                                                                             |
+| `diagnostics.dropped`, `diagnostics.sink_failures`          | counter            | —                                                                                                                                   |
+
+Script metrics count every script call on the World's command connection.
+Two Worlds that share a connection passed as `redis` see each other's
+calls.
+
+**Overhead.** Three alternating runs each of `BENCH_WORLDS=redis pnpm bench`
+with and without a sink (Redis 8.2.3, one laptop, 200 runs per scenario,
+1-second flushes and 5-second samples) sent the same Redis commands per run
+(127, 173–174, 149–151 and 462–465 for the four scenarios) at the same Redis
+CPU (2–9 %). Throughput and latency differences stayed inside the spread
+between runs of the same setting (for example 38–61 runs/s with the sink and
+43–49 without for three sequential steps; serial p50 21–27 ms with and
+23–24 ms without for one step).
+
+**Alerts.** The World does not choose service targets: owners set them.
+The example thresholds below come from the same benchmark. In a burst of
+200 runs on one process, `oldestEligibleAgeMs` peaked at 1.7 s,
+`activeDeliveries` reached the 50-delivery limit, the oldest delivery was
+1.0 s old, and `expiredLeases`, `parked` and every maintenance lag stayed
+at 0, with 2 ms of clock skew. Scale them to your own workload.
+
+| Condition (example threshold)                                              | First action                                                                                                      |
+| -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `live` false                                                               | Restart the process; if it recurs, look for a blocked event loop                                                  |
+| `ready` false on a consumer for 1 min                                      | Read `flags`: `noTarget` (base URL, handlers), `pollStale`, `renewalStale`, `disconnected`                        |
+| `oldestEligibleAgeMs` above 10 s for 5 min (about 5× the burst peak)       | Add consumers or raise `workerConcurrency`; check that consumers are `ready`                                      |
+| `expiredLeases` above 0 for longer than `visibilityTimeoutMs`              | A consumer died or stalls: check `live` on each worker                                                            |
+| `queue.lease_losses` above 0 per hour                                      | A delivery or event loop stalls past the lease: raise `visibilityTimeoutMs` or find the stall                     |
+| `parked` above 0                                                           | Fix the target, then [redrive](#delivery-failures-and-parked-messages)                                            |
+| `queue.target_pauses` above 0                                              | The target refuses or fails: check its queue auth key and key prefix, or its errors                               |
+| Any maintenance lag above 10 min                                           | No consumer runs maintenance: start one, or call `runMaintenance()`                                               |
+| `evictedSinceLastSample` above 0, `persistenceFailing`, or `unsafe` policy | Page: data is lost or at risk. See [Redis recovery](docs/redis-recovery.md#signals-before-and-during-an-incident) |
+| `headroomBytes` below 20 % of `maxMemoryBytes`                             | Add memory or prune retained history                                                                              |
+| `replicaLagSeconds` above the recovery point objective                     | Hold planned failovers until it recovers                                                                          |
+| `abs(clockSkewMs)` above 1 s                                               | Fix NTP: retention and rate decisions use each process's clock                                                    |
+| `diagnostics.dropped` or `diagnostics.sink_failures` above 0               | Fix the sink: it throws, or blocks for longer than a flush                                                        |
 
 ### Hook retention and maintenance
 
@@ -1102,6 +1311,23 @@ server running real workflows) and micro-benchmarks, on one laptop with
   instead of waiting for the poll.
 - **Streams.** Writes queued behind an in-flight append go out in one
   script call, and each stream has its own wake channel.
+- **Fan-out.** The SDK's optional `queueBatch` is not implemented. The SDK
+  then publishes a fan-out's step messages as concurrent `queue` calls,
+  which auto-pipelining sends in one round trip. A batched script (one call
+  per 16 messages) was built and measured in December 2026 on local Redis
+  7.0.15 and 8.2.3, then withheld:
+  - Publishing alone was faster: 16% for 16 messages and 25% for 64, with
+    1 to 3 messages unchanged.
+  - End to end the gain was not shown. A workflow with one 64-step fan-out,
+    at the SDK's default settings, completed about 1 ms sooner out of 47 ms
+    (400 paired runs per mode on each version). The same two servers
+    differed by as much on a one-step workflow, which sends no batch.
+    Throughput over 20 blocks of 200 runs per mode did not change
+    measurably, because the app processes are the bottleneck.
+  - Redis commands per 64-step run fell by about 4%.
+
+  `BENCH_FANOUT_SERVER=1` repeats the end-to-end comparison on a build that
+  offers the method.
 
 Settings that matter:
 
@@ -1118,6 +1344,8 @@ Settings that matter:
 ```bash
 pnpm bench                                   # 200 runs per scenario, Redis vs Local
 BENCH_PROCESSES=4 BENCH_WORLDS=redis pnpm bench
+BENCH_DIAGNOSTICS=1 BENCH_WORLDS=redis pnpm bench  # with a diagnostics sink
+BENCH_FANOUT=1 BENCH_WORLDS=redis pnpm bench -t 'queue fan-out|report'
 ```
 
 ## Development
@@ -1141,7 +1369,13 @@ Set `WORKFLOW_REDIS_EXPECT_VERSION` to make the run fail unless the server's
 CI (`.github/workflows/ci.yml`) runs lint, typecheck, build and the full suite
 once per Redis line in a matrix: `redis:7.0.15-alpine`, the oldest supported
 line, and `redis:8.2.3-alpine`. The patches are pinned, so bump them on
-purpose. The `Lint, typecheck, build, test` check passes only when every leg
+purpose. Each leg then requires the fault suite from the run's JSON report
+(`scripts/release-gate.mjs suite`): `test/lost-reply.test.ts`,
+`test/worker-crash.test.ts` and `test/deployment-recovery.test.ts` must each
+have run with at least one passing test, no failure and no skip. A second
+matrix runs the [soak](docs/redis-recovery.md#soak) smoke profile on each line,
+on a `redis-server` binary copied from the pinned `redis:<version>` image. The
+`Lint, typecheck, build, test` check passes only when every Redis and soak leg
 passes, and fails when a leg fails, is cancelled or is skipped. The release
 workflow calls the same workflow before it publishes. To run both legs
 locally, use one disposable server per version:
@@ -1203,7 +1437,17 @@ What it does:
 
 Logs and vitest JSON reports go to `.e2e/logs/<run>/` (`setup.log`,
 `app-build.log`, `app-server.log`, `runner.log`, `summary.txt`). The script
-exits non-zero when any test fails.
+exits non-zero when any test fails, and when no test passed: an empty lane
+proves nothing.
+
+For release evidence, `--evidence <file>` writes what was tested as JSON:
+the commit and whether the tree was clean, the package name and version as
+packed and as installed from the tarball, the tarball's sha256, the
+upstream commit, the app, VM and lane, Node.js, and the passed, failed and
+skipped counts. `--expect-commit <sha>` fails unless `HEAD` is that commit
+with a clean tree, and `--expect-version <v>` fails unless the packed
+package has that version. The evidence file is written on failure too, with
+`result: "failed"`.
 
 | Lane             | App server                      | Runner                          |
 | ---------------- | ------------------------------- | ------------------------------- |
@@ -1225,6 +1469,39 @@ and the suite runs with queue auth on. `--queue-auth-split` reproduces
 upstream's split (the suite with auth off and dynamic workflows off, then
 `e2e-dynamic-workflow.test.ts` alone with auth on) should a test ever need it;
 no test needs it at the pinned commit.
+
+## Releases
+
+`.github/workflows/release.yml` runs on a version tag (`v1.2.3`). Every job
+checks out the tagged commit:
+
+| Job       | Needs                    | Permissions                   | What it does                                                                                                                                                                                                                                                                |
+| --------- | ------------------------ | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `check`   | —                        | `contents: read`              | The CI workflow: both Redis lines with the fault suite, and the soak smoke on both                                                                                                                                                                                          |
+| `smoke`   | —                        | `contents: read`, no token    | `pnpm e2e -- --app nextjs-turbopack --vm node --lane prod` with `--expect-commit`, `--expect-version` and `--evidence`. Clones and builds the pinned upstream from scratch, with no cache                                                                                   |
+| `gate`    | `check`, `smoke`         | `contents: read`, no token    | Runs even after a failure. Publishes only when `check` and `smoke` both succeeded and the evidence names the tagged commit, a clean tree, the tag's version (packed and installed), a tarball digest and a nonempty run with no failure (`scripts/release-gate.mjs decide`) |
+| `publish` | `check`, `smoke`, `gate` | `contents: write`, `id-token` | Checks the tag against `package.json`, rebuilds from a fresh checkout and publishes with npm provenance                                                                                                                                                                     |
+
+A failed, cancelled, skipped or missing gate blocks publishing. No
+validation job holds a write permission or a secret, and the jobs that run
+upstream code keep no checkout token. `publish` consumes nothing the other
+jobs produced: it rebuilds. The digest in the gate's summary is evidence of
+the tarball the smoke job built and tested from the same commit, not a
+claim that the published bytes are identical.
+
+Test the gate decisions locally, without publishing:
+
+```bash
+pnpm exec vitest run test/release-gates.test.ts
+NEEDS='{"check":{"result":"success"},"smoke":{"result":"skipped"}}' \
+  node scripts/release-gate.mjs decide --require check,smoke \
+  --evidence evidence.json --commit "$(git rev-parse HEAD)" --tag v0.1.0
+```
+
+Branch protection, and who may push a version tag, are repository settings
+outside these files. Before raising production traffic on a release, also
+follow the [rehearsal](docs/redis-recovery.md#before-raising-traffic) on the
+candidate.
 
 ## Draft `worlds-manifest.json` entry
 

@@ -51,6 +51,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { packageEvidence } from './redis-soak.mjs';
 
 const SCRIPT = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(SCRIPT), '..');
@@ -1530,6 +1531,8 @@ async function main() {
     node: process.version,
     redisServer: onPath('redis-server') ?? 'missing',
     package: DIST,
+    // The commit and a digest of dist/: which build this report covers.
+    ...packageEvidence(),
     scrubbedEnvironment: scrubbed,
   });
   const outcomes = [];
