@@ -1,8 +1,12 @@
 import { WorkflowWorldError } from '@workflow/errors';
 import type {
   AnyEventRequest,
+  BatchEventItemResult,
+  BatchEventRequest,
+  CreateEventBatchParams,
   CreateEventParams,
   Event,
+  EventBatchResult,
   EventListResponse,
   EventResult,
   EventsResolveData,
@@ -22,7 +26,8 @@ import {
 import { monotonicFactory } from 'ulid';
 import { decodeOptional } from '../codec.js';
 import type { WorldContext } from '../context.js';
-import { badRequest } from '../errors.js';
+import { badRequest, batchItemRefusal } from '../errors.js';
+import { CREATE_EVENT_BATCH_SOURCE } from '../lua/event-batch.js';
 import { CREATE_EVENT_SOURCE } from '../lua/events.js';
 import {
   evalScriptBuffer,
@@ -38,10 +43,14 @@ import {
   echoed,
   fieldsOf,
 } from './entities.js';
-import { createScriptArgs } from './event-request.js';
+import { batchScriptArgs, createScriptArgs } from './event-request.js';
 import { rateEventDataOf } from './rate.js';
 
 const CREATE_EVENT = luaScript('events.create', ...CREATE_EVENT_SOURCE);
+const CREATE_EVENT_BATCH = luaScript(
+  'events.createBatch',
+  ...CREATE_EVENT_BATCH_SOURCE
+);
 
 /** Events per `HMGET` when reading a range of slots. */
 const READ_CHUNK = 1000;
@@ -238,7 +247,19 @@ export function createEventsStorage(ctx: WorldContext): RedisEventsStorage {
     if (data.eventType === 'run_started' && started && !params?.skipPreload) {
       return page(runId, { limit: getMaxEventsPerRun() }, resolveData);
     }
-    const asked = params?.eventCount;
+    return skippedReport(runId, params?.eventCount, committedSlot, resolveData);
+  }
+
+  /**
+   * The skipped-slot report of a write decided from position `asked` whose
+   * first position is `committedSlot`: the events in the slots between.
+   */
+  async function skippedReport(
+    runId: string,
+    asked: number | undefined,
+    committedSlot: number,
+    resolveData: EventsResolveData
+  ): Promise<LogPage | undefined> {
     if (asked === undefined || asked < 0 || committedSlot <= asked + 1) {
       return undefined;
     }
@@ -374,6 +395,88 @@ export function createEventsStorage(ctx: WorldContext): RedisEventsStorage {
     return result as EventResult;
   }
 
+  /**
+   * `events.createBatch`: the items as their single creates, under one
+   * fence check, in one script (`lua/event-batch.ts`). Each item is
+   * answered as its single create would be; a refused item wrote nothing,
+   * and an item behind a refused item of the same entity is refused too.
+   * Like `create`, it never resends: a lost reply is `UnknownWriteError`.
+   */
+  async function createBatch(
+    runId: string,
+    events: BatchEventRequest[],
+    params?: CreateEventBatchParams
+  ): Promise<EventBatchResult> {
+    const args = batchScriptArgs({
+      runId,
+      events,
+      params,
+      nowMs: ctx.now(),
+      strictDeployments: ctx.config.deploymentRouting === 'strict',
+    });
+    const [seqBefore, items] = unwrapReply(
+      CREATE_EVENT_BATCH,
+      await writeOnce(
+        CREATE_EVENT_BATCH.name,
+        evalScriptBuffer(
+          redis,
+          CREATE_EVENT_BATCH,
+          [],
+          [keys.prefix, JSON.stringify(args.request), ...args.blobs]
+        )
+      )
+    ) as [number, unknown[]];
+    const resolveData = params?.resolveData ?? 'all';
+    // The block starts right after the slots taken before the script ran.
+    const report = await skippedReport(
+      runId,
+      params?.eventCount,
+      seqBefore + 1,
+      resolveData
+    );
+    const expired = !!report?.expiredAt;
+    let allocated = 0;
+    const results = items.map((raw, i): BatchEventItemResult => {
+      let reply: unknown[];
+      try {
+        reply = unwrapReply(CREATE_EVENT_BATCH, raw);
+      } catch (error) {
+        return batchItemRefusal(error) as BatchEventItemResult;
+      }
+      const echo = args.echo[i] as Uint8Array[];
+      const [slot, meta, stored, itemAllocated, , stepFlat, , waitFlat] =
+        reply as [number, Buffer, Buffer | number, number, ...unknown[]];
+      allocated += itemAllocated;
+      const { correlationId } = (events[i] as BatchEventRequest).event as {
+        correlationId: string;
+      };
+      const event = decodeStoredEvent(
+        runId,
+        slot,
+        meta,
+        echoed(stored, echo) as Buffer,
+        expired
+      );
+      const stepFields = fieldsOf(stepFlat, echo);
+      const waitFields = fieldsOf(waitFlat, echo);
+      return {
+        status: 200,
+        event: stripEventDataRefs(event, resolveData),
+        ...(stepFields && {
+          step: decodeStep(runId, correlationId, stepFields, expired),
+        }),
+        ...(waitFields && {
+          wait: decodeWait(runId, correlationId, waitFields),
+        }),
+      };
+    });
+    return {
+      results,
+      ...(report && { events: report.data, hasMore: report.hasMore }),
+      ...(params?.inBand === true && { allocated }),
+    };
+  }
+
   async function list(params: ListEventsParams): Promise<EventListResponse> {
     // The counts are read before the page, so a load that follows its cursor
     // to the end sees every write they stand for (rule 14).
@@ -444,6 +547,7 @@ export function createEventsStorage(ctx: WorldContext): RedisEventsStorage {
 
   return {
     create: create as RedisEventsStorage['create'],
+    createBatch,
     async get(runId, eventId, params) {
       const slot = eventIdToSlot(eventId);
       // The run's expiry after the payload, as in readSlots().

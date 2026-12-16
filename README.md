@@ -91,6 +91,25 @@ the defaults.
 | `dynamicWorkflowCode` | Dynamic workflows: the run's workflow code is stored with the run and returned by `runs.get`                                                                      |
 | `deploymentAffinity`  | Declared only with `deploymentRouting: 'strict'`: each run's messages are claimed only by workers of the deployment that created it                               |
 
+`events.createBatch` is implemented (the method's presence is its
+capability). One batch is one Lua script call: the in-band fence is checked
+once, before anything is written, and each item then runs the same handler
+its single `events.create` runs, so a batched item stores exactly what its
+single write stores (slots, entities, `occurredAt`, payload bytes,
+retention). The answer has one result per item, in request order: a
+committed item gets its event and entity, a refused one the status its
+single write would have had (409, 410, 425; 404 for a step or wait not
+found) and writes nothing, and
+every later item for the same `correlationId` is refused too (409
+`batch-earlier-item-failed`). The committed items take consecutive slots,
+and an in-band batch reports `allocated` and the skipped-slot report like a
+single write. A batch takes only step and wait events, at most 100 of them, with no
+byte limit of its own (it stores the bytes its single writes would store);
+anything else, a run below spec 6, and a repeated entity below spec 9 (except a
+`step_created` followed by its `step_started`) are refused whole with 400.
+A lost reply is never resent by the World. Rate events are never batched
+(`rateEventsInBatch` is not declared).
+
 `queueAuthMode` is `'loopback'`: every delivery carries a queue auth key that
 the World keeps in Redis (`<prefix>:queue-auth-key`), so the flow route
 refuses requests that do not come from a World sharing that Redis and prefix.
@@ -107,9 +126,9 @@ no capability flag for them.
 Run encryption keys (`getEncryptionKeyForRun`) are opt-in; see
 [run encryption](#run-encryption).
 
-Not implemented: `events.createBatch`, `queueBatch`, `invoke`,
-`experimental_hold`, `events.subscribe`, `cancelMany`, analytics. Without
-`queueBatch` the SDK publishes a fan-out as concurrent `queue` calls; see
+Not implemented: `queueBatch`, `invoke`, `experimental_hold`,
+`events.subscribe`, `cancelMany`, analytics. Without `queueBatch` the SDK
+publishes a fan-out as concurrent `queue` calls; see
 [performance](#performance) for why it stays that way.
 
 ## Operational requirements
@@ -510,8 +529,10 @@ after `world.close()`.
   sends only while its original message exists.
 - **Other writes.** A lost claim never starts a handler. An unsettled
   delivery becomes eligible again when its lease expires. The World does
-  not replay settlements, event writes (including steps, hooks and rate
-  decisions), or snapshot saves and deletes after a disconnect. An explicit
+  not replay settlements, event writes (including steps, hooks, rate
+  decisions and `events.createBatch`), or snapshot saves and deletes after
+  a disconnect. An in-band write sent again by its orchestrator is refused
+  by the fence if the first attempt committed. An explicit
   Redis `NOSCRIPT` still allows loading and running the missing script.
 - **Unknown outcomes.** If the result cannot be established, these writes
   report `WorkflowWorldError` with code `REDIS_WRITE_OUTCOME_UNKNOWN`.
@@ -1328,6 +1349,19 @@ server running real workflows) and micro-benchmarks, on one laptop with
 
   `BENCH_FANOUT_SERVER=1` repeats the end-to-end comparison on a build that
   offers the method.
+- **Event batches.** `events.createBatch` is implemented. Without it, on a
+  spec 10 run the SDK writes a suspension's step and wait events one
+  `events.create` at a time, each after the one before, because the in-band
+  fence allows one write in flight. With it, a suspension's creations go out
+  as one script call (up to 64 events), and run-ahead joins a step's
+  outcome with the next step's start. A stand-in that only sent a batch's
+  events in one round trip was measured end to end in December 2026 before
+  this implementation was built; its numbers are not this implementation's.
+  PENDING: the result of the final end-to-end measurement of this
+  implementation goes here once it has run.
+
+  `BENCH_FANOUT_SERVER=1 BENCH_AB_METHOD=createBatch` compares servers with
+  and without the method.
 
 Settings that matter:
 
@@ -1346,6 +1380,7 @@ pnpm bench                                   # 200 runs per scenario, Redis vs L
 BENCH_PROCESSES=4 BENCH_WORLDS=redis pnpm bench
 BENCH_DIAGNOSTICS=1 BENCH_WORLDS=redis pnpm bench  # with a diagnostics sink
 BENCH_FANOUT=1 BENCH_WORLDS=redis pnpm bench -t 'queue fan-out|report'
+BENCH_FANOUT_SERVER=1 BENCH_AB_METHOD=createBatch pnpm bench -t 'A/B'  # end-to-end A/B
 ```
 
 ## Development

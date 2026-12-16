@@ -1,5 +1,11 @@
-import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, realpathSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  openSync,
+  realpathSync,
+} from 'node:fs';
 import {
   cp,
   mkdir,
@@ -10,7 +16,10 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { loadavg } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import type { Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import {
   createFetcher,
@@ -47,9 +56,11 @@ import { uniquePrefix } from '../test/helpers.js';
  * worker busy. `BENCH_QUEUE_BATCH=0` hides the World's `queueBatch` from
  * the SDK, in both tests, to compare against concurrent `queue` calls.
  *
- * This World does not implement `queueBatch`: a batched enqueue script was
- * measured with these tests and withheld (see the README's performance
- * notes). The switches stay to measure a build that offers the method.
+ * This World implements `events.createBatch` but not `queueBatch`, which
+ * was measured end to end with `BENCH_FANOUT_SERVER=1` and withheld (see
+ * the README's performance notes). `BENCH_FANOUT_SERVER=1` with
+ * `BENCH_AB_METHOD=createBatch` compares servers without and with the
+ * World's `events.createBatch`.
  */
 
 const RUNS = Number(process.env.BENCH_RUNS ?? 200);
@@ -134,6 +145,8 @@ interface Result {
   processes?: number;
   /** Client round-trips of one unloaded run, by command. */
   roundTrips?: Record<string, number>;
+  /** The runs, in the order they were started. */
+  runIds?: string[];
 }
 
 /** `INFO commandstats` as `cmd: calls, total µs`, most time first. */
@@ -322,6 +335,7 @@ async function runScenario(
     p99: percentile(latencies, 99),
     max: latencies.at(-1)!,
     failed: rows.filter((r) => r.status !== 'completed').length,
+    runIds,
   };
 }
 
@@ -702,41 +716,64 @@ test.runIf(FANOUT && WORLDS.includes('redis'))(
 );
 
 /**
- * `BENCH_FANOUT_SERVER=1`: an end-to-end A/B of `queueBatch` on fan-out
- * workflows. `bench/fanout/workflows/fanout.ts` is built with the SDK's
- * `wf build` into `.bench/fanout-server/`, next to a copy of
- * `@workflow/world-testing`'s server, so a 64-wide fan-out runs through the
- * real runtime. Two servers share one Redis under their own prefixes:
- * A without `queueBatch`, B with it. Serial runs alternate A B B A run by
- * run; blocks of runs started together alternate A B B A block by block.
- * Every sample is appended to `BENCH_AB_OUT` as one JSON line.
+ * `BENCH_FANOUT_SERVER=1`: an end-to-end A/B of one optional World method,
+ * `BENCH_AB_METHOD` (`queueBatch`, the default, or `createBatch`).
+ * `bench/fanout/workflows/fanout.ts` is built with the SDK's `wf build` into
+ * `.bench/fanout-server/`, next to a copy of `@workflow/world-testing`'s
+ * server, so each workload runs through the real runtime at its defaults.
+ * `BENCH_AB_WORKLOADS` picks them (all by default): `none` (no step), `1`
+ * (one step), `seq10` (ten sequential steps), `15` (three fan-outs of five)
+ * and `wide` (one fan-out of 64).
+ *
+ * - A pair is two fresh server processes on one Redis, under their own
+ *   prefixes: A without the method, B with it. `BENCH_AB_PAIRS` pairs (4)
+ *   run one after another, each stopped and the database flushed before the
+ *   next; even pairs start A first, odd pairs start B first.
+ * - Between them run as many A/A pairs (`BENCH_AB_NULL=0` skips them): the
+ *   same, but B is a second server without the method. A difference there
+ *   is what two identical servers differ by.
+ * - In a pair, serial runs alternate A B B A run by run (B A A B in a pair
+ *   that started B first); blocks of runs started together alternate the
+ *   same way block by block. `BENCH_AB_SERIAL` and `BENCH_AB_BLOCKS` are
+ *   totals per mode across the pairs.
+ * - Serial latency is the run record's `completedAt - createdAt`
+ *   (`serial_ms`, whole ms). Every server also loads a wrapper of the World
+ *   that times each run in its own process, from its `run_created` write to
+ *   its terminal write, with `performance.now()` (`serial_server_ms`), and
+ *   counts the run's `events.create` and `events.createBatch` calls.
+ *
+ * The run stops before measuring if A offers the method or B does not, so
+ * it never compares a build to itself. Every sample is appended to
+ * `BENCH_AB_OUT` as one JSON line.
  */
 const AB = process.env.BENCH_FANOUT_SERVER === '1';
+const AB_METHOD = process.env.BENCH_AB_METHOD ?? 'queueBatch';
 const AB_OUT = process.env.BENCH_AB_OUT ?? resolve('.bench/fanout-ab.jsonl');
-const AB_WORKLOADS = (process.env.BENCH_AB_WORKLOADS ?? 'wide,15,1').split(',');
+const AB_WORKLOADS = (
+  process.env.BENCH_AB_WORKLOADS ?? 'none,1,seq10,15,wide'
+).split(',');
 const AB_METRICS = (process.env.BENCH_AB_METRICS ?? 'serial,throughput').split(
   ','
 );
+const AB_PAIRS = Number(process.env.BENCH_AB_PAIRS ?? 4);
+const AB_NULL = process.env.BENCH_AB_NULL !== '0';
 const AB_WARMUP = Number(process.env.BENCH_AB_WARMUP ?? 30);
 const AB_SERIAL = Number(process.env.BENCH_AB_SERIAL ?? 400);
 const AB_BLOCKS = Number(process.env.BENCH_AB_BLOCKS ?? 20);
 const AB_BLOCK_RUNS = Number(process.env.BENCH_AB_BLOCK_RUNS ?? 200);
 
+if (AB && AB_METHOD !== 'queueBatch' && AB_METHOD !== 'createBatch') {
+  throw new Error('BENCH_AB_METHOD must be queueBatch or createBatch');
+}
+
 const AB_FILE = 'workflows/fanout.ts';
 const AB_SCENARIOS: Record<string, Scenario> = {
-  wide: {
-    name: 'fan-out of 64',
+  none: {
+    name: 'no step',
     file: AB_FILE,
-    workflow: 'wideFanOutWorkflow',
+    workflow: 'noStepWorkflow',
     args: [],
-    steps: 64,
-  },
-  '15': {
-    name: '3 fan-outs of 5',
-    file: AB_FILE,
-    workflow: 'threeBatchesOfFiveWorkflow',
-    args: [],
-    steps: 15,
+    steps: 0,
   },
   '1': {
     name: '1 step',
@@ -745,20 +782,47 @@ const AB_SCENARIOS: Record<string, Scenario> = {
     args: [1, 2],
     steps: 1,
   },
+  seq10: {
+    name: '10 sequential steps',
+    file: AB_FILE,
+    workflow: 'tenSequentialWorkflow',
+    args: [],
+    steps: 10,
+  },
+  '15': {
+    name: '3 fan-outs of 5',
+    file: AB_FILE,
+    workflow: 'threeBatchesOfFiveWorkflow',
+    args: [],
+    steps: 15,
+  },
+  wide: {
+    name: 'fan-out of 64',
+    file: AB_FILE,
+    workflow: 'wideFanOutWorkflow',
+    args: [],
+    steps: 64,
+  },
 };
 
 /**
- * Builds the fan-out server once: the bench workflows compiled by `wf
- * build`, served by a copy of `@workflow/world-testing`'s server code, whose
- * `startServer` starts that copy. Replies its `util.mjs`.
+ * Builds the bench server: the bench workflows compiled by `wf build`,
+ * served by a copy of `@workflow/world-testing`'s server code. Rebuilt when
+ * the workflows changed. Replies the copy's `util.mjs` and its server path.
  */
 async function fanoutServer(): Promise<{
-  startServer: typeof startServer;
-  createFetcher: typeof createFetcher;
+  testing: { createFetcher: typeof createFetcher };
+  serverPath: string;
 }> {
   const dir = resolve('.bench/fanout-server');
   const util = join(dir, 'dist/src/util.mjs');
-  if (!existsSync(join(dir, 'dist/.well-known/workflow/v1/flow.mjs'))) {
+  const source = await readFile(resolve('bench/fanout/workflows/fanout.ts'));
+  const stamp = join(dir, 'workflows.stamp');
+  const built = existsSync(stamp) ? await readFile(stamp) : undefined;
+  if (
+    !existsSync(join(dir, 'dist/.well-known/workflow/v1/flow.mjs')) ||
+    !built?.equals(source)
+  ) {
     const testing = realpathSync(
       resolve('node_modules/@workflow/world-testing')
     );
@@ -780,7 +844,7 @@ async function fanoutServer(): Promise<{
       cwd: dir,
       stdio: 'inherit',
     });
-    const built = join(dir, '.well-known/workflow/v1');
+    const out = join(dir, '.well-known/workflow/v1');
     for (const file of [
       'flow.mjs',
       'webhook.mjs',
@@ -788,108 +852,369 @@ async function fanoutServer(): Promise<{
       'manifest.json',
     ]) {
       await cp(
-        join(built, file),
+        join(out, file),
         join(dir, 'dist/.well-known/workflow/v1', file)
       );
     }
+    await writeFile(stamp, source);
   }
-  return import(pathToFileURL(util).href);
+  return {
+    testing: await import(pathToFileURL(util).href),
+    serverPath: join(dir, 'dist/src/server.mjs'),
+  };
 }
 
-test.runIf(AB)(
-  'fan-out A/B: redis world',
-  { timeout: 4 * 60 * 60_000 },
-  async () => {
-    const testing = await fanoutServer();
-    const redis = new Redis(inject('redisUrl'));
-    const version = /^redis_version:(\S+)/m.exec(
-      await redis.info('server')
-    )?.[1];
-    const inline = MAX_INLINE_STEPS ?? 'default';
-    const start = async (world: string) =>
-      testing.createFetcher(
-        await testing.startServer({
-          world,
-          env: {
+/**
+ * A world module wrapping the built World for one side of the A/B: `strip`
+ * hides the method from the SDK. In every mode it times each run in the
+ * server's own process and counts its event writes, appending one JSON line
+ * per finished run to `BENCH_AB_STATS_FILE` (every 250 ms, off the run's
+ * path).
+ */
+async function abWorld(options: { strip?: string }): Promise<string> {
+  const built = pathToFileURL(resolve('dist/index.js')).href;
+  const file = resolve(
+    `.bench/ab-world-${options.strip ? `no-${options.strip}` : 'built'}-${Date.now()}.mjs`
+  );
+  await mkdir('.bench', { recursive: true });
+  await writeFile(
+    file,
+    `import { appendFile } from 'node:fs/promises';
+import { performance } from 'node:perf_hooks';
+import { createWorld as create } from ${JSON.stringify(built)};
+export * from ${JSON.stringify(built)};
+const STRIP = ${JSON.stringify(options.strip ?? null)};
+const OUT = process.env.BENCH_AB_STATS_FILE;
+const lines = [];
+if (OUT) {
+  setInterval(() => {
+    if (lines.length > 0) appendFile(OUT, lines.splice(0).join('')).catch(() => {});
+  }, 250).unref();
+}
+const runs = new Map();
+const of = (runId) => {
+  let r = runs.get(runId);
+  if (!r) runs.set(runId, (r = { creates: 0, batches: 0, batchEvents: 0, sizes: [] }));
+  return r;
+};
+const TERMINAL = new Set(['run_completed', 'run_failed', 'run_cancelled']);
+export function createWorld(options) {
+  const world = create(options);
+  const single = world.events.create;
+  const batch = STRIP === 'createBatch' ? undefined : world.events.createBatch;
+  const events = { ...world.events };
+  delete events.createBatch;
+  events.create = async (runId, data, params) => {
+    const startedAt = performance.now();
+    const result = await single(runId, data, params);
+    const id = runId || result?.run?.runId || result?.event?.runId;
+    if (id) {
+      const r = of(id);
+      r.creates++;
+      if (data.eventType === 'run_created') r.startedAt = startedAt;
+      if (TERMINAL.has(data.eventType) && r.startedAt !== undefined) {
+        const { startedAt: from, ...counts } = r;
+        lines.push(JSON.stringify({ runId: id, ms: performance.now() - from, ...counts }) + '\\n');
+        runs.delete(id);
+      }
+    }
+    return result;
+  };
+  if (batch) {
+    events.createBatch = (runId, items, params) => {
+      const r = of(runId);
+      r.batches++;
+      r.batchEvents += items.length;
+      r.sizes.push(items.length);
+      return batch.call(world.events, runId, items, params);
+    };
+  }
+  const out = { ...world, events };
+  if (STRIP === 'queueBatch') delete out.queueBatch;
+  return out;
+}
+export default createWorld;
+`
+  );
+  return file;
+}
+
+/** Whether the world module at `file` offers `method`. */
+async function offers(file: string, method: string): Promise<boolean> {
+  const world = (await import(pathToFileURL(file).href)).createWorld({
+    url: inject('redisUrl'),
+    keyPrefix: uniquePrefix('ab-probe'),
+  });
+  const has =
+    method === 'queueBatch'
+      ? typeof world.queueBatch === 'function'
+      : typeof world.events.createBatch === 'function';
+  await world.close();
+  return has;
+}
+
+/** A server process of its own, with a way to stop it. */
+async function spawnServer(
+  testing: { createFetcher: typeof createFetcher },
+  serverPath: string,
+  world: string,
+  env: Record<string, string>,
+  log: string
+): Promise<{
+  fetcher: ReturnType<typeof createFetcher>;
+  stop(): Promise<void>;
+}> {
+  const out = openSync(log, 'a');
+  const proc = spawn('node', [serverPath], {
+    stdio: ['ignore', out, out, 'pipe'],
+    env: {
+      ...process.env,
+      WORKFLOW_TARGET_WORLD: world,
+      CONTROL_FD: '3',
+      ...env,
+    },
+  });
+  closeSync(out);
+  const control = await new Promise<{ info: { port: number } }>(
+    (done, fail) => {
+      proc.once('exit', (code) =>
+        fail(new Error(`server exited (${code}) before listening; see ${log}`))
+      );
+      createInterface({ input: proc.stdio[3] as Readable }).once(
+        'line',
+        (line) => done(JSON.parse(line))
+      );
+    }
+  );
+  return {
+    fetcher: testing.createFetcher(control as never),
+    async stop() {
+      if (proc.exitCode !== null || proc.signalCode !== null) return;
+      const exited = new Promise((done) => proc.once('exit', done));
+      proc.kill();
+      await Promise.race([exited, sleep(5_000)]);
+    },
+  };
+}
+
+/** Per finished run, what the server's wrapper recorded, by run id. */
+async function serverStats(
+  file: string
+): Promise<
+  Map<
+    string,
+    { ms: number; creates: number; batches: number; batchEvents: number }
+  >
+> {
+  const rows = new Map();
+  if (!existsSync(file)) return rows;
+  for (const line of (await readFile(file, 'utf8')).split('\n')) {
+    if (!line) continue;
+    const row = JSON.parse(line);
+    rows.set(row.runId, row);
+  }
+  return rows;
+}
+
+test.runIf(AB)('A/B: redis world', { timeout: 8 * 60 * 60_000 }, async () => {
+  const { testing, serverPath } = await fanoutServer();
+  const redis = new Redis(inject('redisUrl'));
+  const version = /^redis_version:(\S+)/m.exec(await redis.info('server'))?.[1];
+  const inline = MAX_INLINE_STEPS ?? 'default';
+  const unknown = AB_WORKLOADS.filter((name) => !AB_SCENARIOS[name]);
+  if (unknown.length > 0) {
+    throw new Error(`Unknown BENCH_AB_WORKLOADS: ${unknown.join(', ')}`);
+  }
+  const worlds = {
+    without: await abWorld({ strip: AB_METHOD }),
+    with: await abWorld({}),
+  };
+  if (await offers(worlds.without, AB_METHOD)) {
+    throw new Error(`A still offers ${AB_METHOD}`);
+  }
+  if (!(await offers(worlds.with, AB_METHOD))) {
+    throw new Error(
+      `dist has no ${AB_METHOD}: A and B would run the same code. Build a World that offers it first.`
+    );
+  }
+  const run = Date.now();
+  await mkdir(resolve('.bench/ab-stats'), { recursive: true });
+  // Continues a sequence another run of this test started.
+  let seq = Number(process.env.BENCH_AB_SEQ0 ?? 0);
+  const record = (row: Record<string, unknown>) =>
+    appendFileSync(
+      AB_OUT,
+      `${JSON.stringify({
+        redis: version,
+        method: AB_METHOD,
+        inline,
+        ...row,
+        seq: seq++,
+        at: Date.now(),
+        load1: Math.round(loadavg()[0]! * 100) / 100,
+      })}\n`
+    );
+
+  const cells = AB_NULL ? (['AB', 'AA'] as const) : (['AB'] as const);
+  const serialPerPair = Math.ceil(AB_SERIAL / AB_PAIRS);
+  const blocksPerPair = Math.ceil(AB_BLOCKS / AB_PAIRS);
+  for (let pair = 0; pair < AB_PAIRS; pair++) {
+    for (const cell of cells) {
+      const worldOf = {
+        A: worlds.without,
+        B: cell === 'AB' ? worlds.with : worlds.without,
+      };
+      const first = pair % 2 === 0 ? 'A' : 'B';
+      const second = first === 'A' ? 'B' : 'A';
+      /** A B B A, or B A A B in a pair that started B. */
+      const modeAt = (i: number) =>
+        i % 4 === 0 || i % 4 === 3 ? first : second;
+      const tag = `${version}-${run}-${cell}-${pair}`;
+      const stats = {
+        A: resolve(`.bench/ab-stats/${tag}-A.jsonl`),
+        B: resolve(`.bench/ab-stats/${tag}-B.jsonl`),
+      };
+      const servers = {} as Record<
+        'A' | 'B',
+        Awaited<ReturnType<typeof spawnServer>>
+      >;
+      for (const mode of [first, second] as const) {
+        servers[mode] = await spawnServer(
+          testing,
+          serverPath,
+          worldOf[mode],
+          {
             WORKFLOW_REDIS_KEY_PREFIX: uniquePrefix('ab'),
+            BENCH_AB_STATS_FILE: stats[mode],
             ...(MAX_INLINE_STEPS !== undefined && {
               WORKFLOW_MAX_INLINE_STEPS: MAX_INLINE_STEPS,
             }),
           },
-        })
-      );
-    const built = await import(pathToFileURL(resolve('dist/index.js')).href);
-    const probe = built.createWorld({
-      url: inject('redisUrl'),
-      keyPrefix: uniquePrefix('ab-probe'),
-    });
-    const offered = typeof probe.queueBatch === 'function';
-    await probe.close();
-    if (!offered) {
-      throw new Error(
-        'dist has no queueBatch: A and B would run the same code. Build a World that offers it first.'
-      );
-    }
-    const servers = {
-      A: await start(await singleSendWorld('./dist/index.js')),
-      B: await start('./dist/index.js'),
-    };
-    // Continues a sequence another run of this test started.
-    let seq = Number(process.env.BENCH_AB_SEQ0 ?? 0);
-    const record = (row: Record<string, unknown>) =>
-      appendFileSync(
-        AB_OUT,
-        `${JSON.stringify({ redis: version, inline, ...row, seq: seq++, at: Date.now() })}\n`
-      );
-    /** A B B A, repeated. */
-    const modeAt = (i: number) => (i % 4 === 0 || i % 4 === 3 ? 'A' : 'B');
-
-    for (const workload of AB_WORKLOADS) {
-      const scenario = AB_SCENARIOS[workload]!;
-      if (AB_METRICS.includes('serial')) {
-        for (let i = 0; i < 2 * AB_WARMUP; i++) {
-          await runScenario('redis', servers[modeAt(i)], scenario, 1);
-        }
-        for (let i = 0; i < 2 * AB_SERIAL; i++) {
-          const mode = modeAt(i);
-          const r = await runScenario('redis', servers[mode], scenario, 1);
-          record({
-            workload,
-            metric: 'serial_ms',
-            mode,
-            value: r.p50,
-            ...(r.failed > 0 && { failed: true }),
-          });
-        }
+          resolve(`.bench/ab-stats/${tag}-${mode}.log`)
+        );
       }
-      if (AB_METRICS.includes('throughput')) {
-        for (let i = 0; i < 2 * AB_BLOCKS; i++) {
-          const mode = modeAt(i);
-          const before = await redisCounters(redis);
-          const r = await runScenario(
-            'redis',
-            servers[mode],
-            scenario,
-            AB_BLOCK_RUNS
-          );
-          const after = await redisCounters(redis);
-          record({
-            workload,
-            metric: 'runs_per_s',
-            mode,
-            value: r.runsPerSec,
-            // Context only: both servers' idle polling is included.
-            commandsPerRun: Math.round(
-              (after.commands - before.commands) / AB_BLOCK_RUNS
-            ),
-            ...(r.failed > 0 && { failed: true, failedRuns: r.failed }),
-          });
+      const common = (mode: 'A' | 'B') => ({
+        cell,
+        pair,
+        mode,
+        world: worldOf[mode] === worlds.with ? 'with' : 'without',
+        startedFirst: first,
+      });
+      try {
+        for (const workload of AB_WORKLOADS) {
+          const scenario = AB_SCENARIOS[workload]!;
+          if (AB_METRICS.includes('serial')) {
+            const outputs = new Map<string, string>();
+            for (let i = 0; i < 2 * AB_WARMUP; i++) {
+              const mode = modeAt(i);
+              const r = await runScenario(
+                'redis',
+                servers[mode].fetcher,
+                scenario,
+                1
+              );
+              const output = JSON.stringify(
+                (await servers[mode].fetcher.getRun(r.runIds![0]!)).output
+              );
+              outputs.set(mode, output);
+            }
+            if (outputs.get('A') !== outputs.get('B')) {
+              throw new Error(
+                `${workload}: A and B returned different outputs: ${outputs.get('A')} / ${outputs.get('B')}`
+              );
+            }
+            const samples: { mode: 'A' | 'B'; runId: string }[] = [];
+            for (let i = 0; i < 2 * serialPerPair; i++) {
+              const mode = modeAt(i);
+              const r = await runScenario(
+                'redis',
+                servers[mode].fetcher,
+                scenario,
+                1
+              );
+              samples.push({ mode, runId: r.runIds![0]! });
+              record({
+                workload,
+                metric: 'serial_ms',
+                ...common(mode),
+                value: r.p50,
+                runId: r.runIds![0],
+                ...(r.failed > 0 && { failed: true }),
+              });
+            }
+            // The wrappers flush every 250 ms.
+            await sleep(1_000);
+            const server = {
+              A: await serverStats(stats.A),
+              B: await serverStats(stats.B),
+            };
+            for (const { mode, runId } of samples) {
+              const row = server[mode].get(runId);
+              record({
+                workload,
+                metric: 'serial_server_ms',
+                ...common(mode),
+                value: row ? Math.round(row.ms * 1000) / 1000 : null,
+                runId,
+                ...(row && {
+                  creates: row.creates,
+                  batches: row.batches,
+                  batchEvents: row.batchEvents,
+                }),
+                ...(!row && { failed: true }),
+              });
+            }
+            if (cell === 'AB' && pair === 0) {
+              for (const mode of ['A', 'B'] as const) {
+                const trips = await roundTripsPerRun(
+                  servers[mode].fetcher,
+                  scenario
+                );
+                record({
+                  workload,
+                  metric: 'commands_per_run',
+                  ...common(mode),
+                  value: trips.total,
+                  byCommand: trips,
+                });
+              }
+            }
+          }
+          if (AB_METRICS.includes('throughput')) {
+            for (let i = 0; i < 2 * blocksPerPair; i++) {
+              const mode = modeAt(i);
+              const before = await redisCounters(redis);
+              const r = await runScenario(
+                'redis',
+                servers[mode].fetcher,
+                scenario,
+                AB_BLOCK_RUNS
+              );
+              const after = await redisCounters(redis);
+              record({
+                workload,
+                metric: 'runs_per_s',
+                ...common(mode),
+                value: r.runsPerSec,
+                // Context only: both servers' idle polling is included.
+                commandsPerRun: Math.round(
+                  (after.commands - before.commands) / AB_BLOCK_RUNS
+                ),
+                ...(r.failed > 0 && { failed: true, failedRuns: r.failed }),
+              });
+            }
+          }
         }
+      } finally {
+        await servers.A?.stop();
+        await servers.B?.stop();
       }
+      // The next pair starts on an empty database.
+      await redis.flushdb();
     }
-    redis.disconnect();
   }
-);
+  redis.disconnect();
+});
 
 test('report', () => {
   console.table(

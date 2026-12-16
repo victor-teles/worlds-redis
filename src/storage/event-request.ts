@@ -6,6 +6,8 @@ import {
 import type {
   AnyEventRequest,
   AttributeChange,
+  BatchEventRequest,
+  CreateEventBatchParams,
   CreateEventParams,
   StartHook,
 } from '@workflow/world';
@@ -659,5 +661,130 @@ export function createScriptArgs(input: {
     request: withoutUndefined(request) as CreateScriptArgs['request'],
     blobs: sent.blobs,
     echo: sent.echo,
+  };
+}
+
+/**
+ * The events an `events.createBatch` takes: the step and wait events the
+ * pinned runtime batches (a suspension's creations, the spec 8 born-running
+ * pair, run-ahead's step outcomes). Every other event, rate events included
+ * (`rateEventsInBatch` is not declared), is written with `events.create`,
+ * and a batch holding one is refused whole.
+ */
+export const BATCH_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'step_created',
+  'step_started',
+  'step_completed',
+  'step_failed',
+  'step_retrying',
+  'wait_created',
+  'wait_completed',
+]);
+
+/**
+ * Events in one batch. The runtime sends at most 64 (world-vercel takes
+ * 100). There is no byte bound: a batch stores the bytes its single writes
+ * would store, and a spec 8 suspension sends up to 16 creations of any
+ * size, so a byte bound would refuse a fan-out that single writes accept.
+ */
+export const MAX_BATCH_EVENTS = 100;
+
+/** The batch script's request (ARGV[2], JSON) and every item's blobs. */
+export interface BatchScriptArgs {
+  request: Record<string, unknown> & { items: Record<string, unknown>[] };
+  /** Every item's blobs, in item order: ARGV[3..]. */
+  blobs: Uint8Array[];
+  /** Per item, its blobs by reply index less one (as `CreateScriptArgs`). */
+  echo: Uint8Array[][];
+}
+
+/**
+ * Builds a batch as the single writes it stands for: each item through
+ * `createScriptArgs` with the batch's fence and its own time, so a batched
+ * item is the request its single create would send. Refuses a malformed or
+ * unsupported batch whole (400), before anything reaches Redis; the checks
+ * that need the run (its spec, a repeated entity below spec 9) are the
+ * script's, also before any write.
+ */
+export function batchScriptArgs(input: {
+  runId: string;
+  events: readonly BatchEventRequest[];
+  params: CreateEventBatchParams | undefined;
+  nowMs: number;
+  strictDeployments?: boolean;
+}): BatchScriptArgs {
+  const { runId, events, params, nowMs } = input;
+  if (typeof runId !== 'string' || runId === '') {
+    throw badRequest('runId is required for an event batch');
+  }
+  if (!Array.isArray(events) || events.length === 0) {
+    throw badRequest('An event batch needs at least one event');
+  }
+  if (events.length > MAX_BATCH_EVENTS) {
+    throw badRequest(
+      `An event batch holds at most ${MAX_BATCH_EVENTS} events, not ${events.length}`,
+      'batch-too-large'
+    );
+  }
+  const inBand = params?.inBand === true;
+  const items: Record<string, unknown>[] = [];
+  const blobs: Uint8Array[] = [];
+  const echo: Uint8Array[][] = [];
+  const created = new Set<string>();
+  for (const item of events) {
+    const data = item?.event as AnyEventRequest | undefined;
+    const eventType = data?.eventType as string | undefined;
+    if (typeof eventType !== 'string' || !BATCH_EVENT_TYPES.has(eventType)) {
+      throw badRequest(
+        `${String(eventType)} is not accepted in an event batch; write it with events.create`,
+        'batch-event-unsupported'
+      );
+    }
+    const correlationId = (data as { correlationId?: unknown }).correlationId;
+    if (eventType === 'step_created' && typeof correlationId === 'string') {
+      created.add(correlationId);
+    }
+    // The born-running pair: the step's input rides its step_created.
+    if (
+      eventType === 'step_started' &&
+      typeof correlationId === 'string' &&
+      created.has(correlationId) &&
+      isChildEntityCreationEvent(data as AnyEventRequest)
+    ) {
+      throw badRequest(
+        `The step_started of step "${correlationId}" follows its step_created in this batch and carries the step's input; the input rides the step_created`,
+        'batch-entity-repeated'
+      );
+    }
+    const args = createScriptArgs({
+      runId,
+      minted: false,
+      data: data as AnyEventRequest,
+      params: {
+        ...(inBand && {
+          inBand: true,
+          expectedSeqInBand: params?.expectedSeqInBand,
+        }),
+        ...(item.occurredAt !== undefined && { occurredAt: item.occurredAt }),
+      } as CreateEventParams,
+      nowMs,
+      strictDeployments: input.strictDeployments,
+    });
+    // Its blobs follow the items before it: ARGV[2 + base + i].
+    items.push({ ...args.request, base: blobs.length });
+    blobs.push(...args.blobs);
+    echo.push(args.echo);
+  }
+  return {
+    request: {
+      runId,
+      now: nowMs,
+      inBand,
+      fenced: inBand,
+      ...(inBand && { expectedSeqInBand: params?.expectedSeqInBand }),
+      items,
+    },
+    blobs,
+    echo,
   };
 }

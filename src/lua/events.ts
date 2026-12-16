@@ -56,6 +56,7 @@ import {
   SPEC_VERSION_MAX_SUPPORTED,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
+  SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
   TERMINAL_STEP_STATUSES,
 } from '@workflow/world';
 import { LUA_RUN_RELEASE, RUN_FINISH_RELEASE_LIMIT } from './hooks.js';
@@ -79,6 +80,7 @@ export const SCRIPT_CONSTANTS = {
   attrMax: ATTRIBUTE_MAX_PER_RUN,
   legacySpec: SPEC_VERSION_LEGACY,
   forceClaimSpec: SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
+  slotIdentitySpec: SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
   admissionRejected: START_HOOK_ADMISSION_REJECTED,
   candidateCancelled: START_HOOK_CANDIDATE_CANCELLED,
   retentionStreamLimit: RETENTION_STREAM_LIMIT,
@@ -89,7 +91,11 @@ export const ECHO_MIN_BYTES = 16;
 
 const STEP_FIELDS = STEP_PAYLOAD_FIELDS.map((f) => `'${f}'`).join(', ');
 
-const CREATE_EVENT_BODY = `
+/**
+ * A create's request: the values its handlers read (`req`, `B`, `T`,
+ * `cid`, `at`), and the event family whose handlers it defines.
+ */
+const CREATE_EVENT_SETUP = `
 K.init(ARGV[1])
 local req = cjson.decode(ARGV[2])
 local blobNames = req.blobs
@@ -103,12 +109,11 @@ if joins ~= nil then
     B[join[1]] = table.concat(parts)
   end
 end
-local C = ${luaLiteral(SCRIPT_CONSTANTS)}
-local num, err, present = S.num, S.err, S.present
-
 local T = req.type
 -- The event family picks which handlers this call defines.
+local DEFINE = {}
 local family = string.match(T, '^(%a+)_')
+if family ~= nil then DEFINE[family] = true end
 local runId = req.runId
 local at = req.createdAt
 local now = req.now
@@ -117,6 +122,18 @@ local CREATED = K.created(runId)
 local cid = req.correlationId
 -- The run's payloads expired (or expire in this call): nothing is stored.
 local PURGED = false
+`;
+
+/**
+ * The helpers and the handlers of the families in `DEFINE`, shared by the
+ * create script and the batch script (`lua/event-batch.ts`). A handler
+ * reads its request from the setup's locals (`req`, `B`, `T`, `cid`,
+ * `at`, `blobNames`, `joins`), so a batch sets them per item and runs
+ * the very handler a single create of that item runs.
+ */
+export const EVENT_HANDLERS = `
+local C = ${luaLiteral(SCRIPT_CONSTANTS)}
+local num, err, present = S.num, S.err, S.present
 
 -- ------------------------------------------------------------- helpers
 
@@ -246,7 +263,7 @@ end
 
 local H = {}
 
-if family == 'run' then
+if DEFINE.run then
 
 -- ------------------------------------------------------ start hook admission
 --
@@ -544,7 +561,9 @@ H.run_completed = finish_run
 H.run_failed = finish_run
 H.run_cancelled = finish_run
 
-elseif family == 'attr' then
+end
+
+if DEFINE.attr then
 
 H.attr_set = function(run)
   if run == nil then return nil, no_run() end
@@ -565,7 +584,9 @@ H.attr_set = function(run)
   return appended('attr_set', B.eventData, nil, { run = true })
 end
 
-elseif family == 'step' then
+end
+
+if DEFINE.step then
 
 local TERMINAL_STEP = ${luaSet(TERMINAL_STEP_STATUSES)}
 
@@ -701,7 +722,9 @@ H.step_retrying = function(run)
   return appended('step_retrying', B.eventData, nil, { stepId = cid })
 end
 
-elseif family == 'wait' then
+end
+
+if DEFINE.wait then
 
 H.wait_created = function(run)
   if run == nil then return nil, no_run() end
@@ -749,7 +772,9 @@ H.wait_completed = function(run)
   return appended('wait_completed', B.eventData, nil, { waitId = cid })
 end
 
-elseif family == 'hook' then
+end
+
+if DEFINE.hook then
 
 -- Appends a World-written event with no blob to another run's log (a force
 -- claim's hook_disposed in the victim's), at the World clock.
@@ -893,7 +918,9 @@ H.hook_disposed = function(run)
   return appended('hook_disposed', B.eventData)
 end
 
-elseif family == 'rate' then
+end
+
+if DEFINE.rate then
 
 -- Rate limits (spec 10): the algorithm ports, then H.rate_created and
 -- H.rate_acquired.
@@ -902,40 +929,110 @@ ${LUA_RATE_HANDLERS}
 
 end
 
--- ------------------------------------------------------------------ main
+-- --------------------------------------------- shared by create and batch
 
-local run = nil
-if T ~= 'run_created' then
-  local f = redis.call('HMGET', RUN, 'status', 'specVersion', 'startedAt', 'workflowName', 'seq', 'seqInBand',
-    'retention', 'expiredAt')
-  -- The fence comes first: a stale in-band writer touches nothing and
-  -- hears 412, never a refusal about state the current writer created
-  -- (rule 8).
-  if req.fenced then
-    local seq = tonumber(f[5]) or 0
-    local seqInBand = tonumber(f[6]) or C.inBandAtCreation
-    if seqInBand ~= req.expectedSeqInBand then
-      return err('in-band-superseded',
-        'In-band write on run ' .. runId .. ' expected seqInBand ' .. req.expectedSeqInBand ..
-        ', but the run is at ' .. seqInBand ..
-        '. Another orchestrator wrote in-band events this one has not seen; stop writing and redeliver.',
-        { seq = seq, seqInBand = seqInBand })
-    end
+-- The fence, from the run's 'seq' and 'seqInBand' fields: a stale in-band
+-- writer touches nothing and hears 412, never a refusal about state the
+-- current writer created (rule 8). nil when the expected count holds.
+local function fence_refusal(seqField, seqInBandField, expected)
+  local seq = tonumber(seqField) or 0
+  local seqInBand = tonumber(seqInBandField) or C.inBandAtCreation
+  if seqInBand == expected then return nil end
+  return err('in-band-superseded',
+    'In-band write on run ' .. runId .. ' expected seqInBand ' .. expected ..
+    ', but the run is at ' .. seqInBand ..
+    '. Another orchestrator wrote in-band events this one has not seen; stop writing and redeliver.',
+    { seq = seq, seqInBand = seqInBand })
+end
+
+-- The run fields every write reads, in this order.
+local RUN_FIELDS = { 'status', 'specVersion', 'startedAt', 'workflowName', 'seq', 'seqInBand',
+  'retention', 'expiredAt' }
+
+-- The run a handler reads, from RUN_FIELDS' values: nil when there is none,
+-- or nil and a refusal for a run of a newer spec. Sets PURGED.
+local function run_of(f)
+  if not f[1] then return nil end
+  local run = { status = f[1], specVersion = tonumber(f[2]) or 0, startedAt = f[3] or nil, workflowName = f[4],
+    retention = f[7] or nil }
+  PURGED = f[8] ~= false and f[8] ~= nil
+  if run.specVersion > C.maxSpec then
+    return nil, err('run-not-supported', 'Run requires a newer World',
+      { runSpecVersion = run.specVersion, worldSpecVersion = C.maxSpec })
   end
-  if f[1] then
-    run = { status = f[1], specVersion = tonumber(f[2]) or 0, startedAt = f[3] or nil, workflowName = f[4],
-      retention = f[7] or nil }
-    PURGED = f[8] ~= false and f[8] ~= nil
-    if run.specVersion > C.maxSpec then
-      return err('run-not-supported', 'Run requires a newer World',
-        { runSpecVersion = run.specVersion, worldSpecVersion = C.maxSpec })
-    end
-  end
+  return run
 end
 
 local WAKES_ORCHESTRATOR = {
   hook_received = true, step_completed = true, step_failed = true, wait_completed = true,
 }
+
+-- After a committed outcome: an out-of-band outcome the run's orchestrator
+-- must read next. A step settling after its run finished needs none.
+local function after_commit(run, outcome)
+  if WAKES_ORCHESTRATOR[T] and not req.inBand and outcome.allocated > 0 and
+      run ~= nil and not S.TERMINAL_RUN[run.status] then
+    record_work(runId)
+  end
+end
+
+-- A committed outcome's reply: { 'ok', slot, meta, data, allocated, run,
+-- step, hook, wait, stepCreated }. A value whose bytes are a request blob's
+-- (ARGV[2 + base + i]) is replied as that blob's 1-based index (the
+-- header's reply echo).
+local function reply_of(outcome, base)
+  local echo = {}
+  for i = 1, #blobNames do
+    local value = ARGV[2 + base + i]
+    if #value >= ${ECHO_MIN_BYTES} and echo[value] == nil then echo[value] = i end
+  end
+  if joins ~= nil then
+    for j, join in ipairs(joins) do
+      local value = B[join[1]]
+      if echo[value] == nil then echo[value] = #blobNames + j end
+    end
+  end
+  local function entity(present_, key)
+    if not present_ then return {} end
+    local flat = redis.call('HGETALL', key)
+    for i = 2, #flat, 2 do
+      local index = echo[flat[i]]
+      if index ~= nil then flat[i] = index end
+    end
+    return flat
+  end
+  local data = outcome.data
+  return {
+    'ok',
+    outcome.slot,
+    outcome.meta or '',
+    data and (echo[data] or data) or '',
+    outcome.allocated,
+    entity(outcome.run, RUN),
+    entity(outcome.stepId, K.step(runId, outcome.stepId or '')),
+    entity(outcome.hookId, K.hook(runId, outcome.hookId or '')),
+    entity(outcome.waitId, K.wait(runId, outcome.waitId or '')),
+    outcome.stepCreated and 1 or 0,
+  }
+end
+`;
+
+const CREATE_EVENT_MAIN = `
+-- ------------------------------------------------------------------ main
+
+local run = nil
+if T ~= 'run_created' then
+  local f = redis.call('HMGET', RUN, unpack(RUN_FIELDS))
+  -- The fence comes first (rule 8).
+  if req.fenced then
+    local stale = fence_refusal(f[5], f[6], req.expectedSeqInBand)
+    if stale ~= nil then return stale end
+  end
+  local unsupported
+  run, unsupported = run_of(f)
+  if unsupported ~= nil then return unsupported end
+end
+
 local handler = H[T]
 if handler == nil then return err('bad-request', 'Unsupported event type "' .. T .. '"') end
 local outcome, refusal = handler(run)
@@ -944,48 +1041,12 @@ if refusal ~= nil then return refusal end
 if req.inBand and T ~= 'run_created' and outcome.allocated > 0 then
   redis.call('HINCRBY', RUN, 'seqInBand', outcome.allocated)
 end
--- An out-of-band outcome the run's orchestrator must read next. A step
--- settling after its run finished needs none.
-if WAKES_ORCHESTRATOR[T] and not req.inBand and outcome.allocated > 0 and
-    run ~= nil and not S.TERMINAL_RUN[run.status] then
-  record_work(runId)
-end
-
--- Reply echo: request blob bytes → their 1-based index.
-local echo = {}
-for i = 1, #blobNames do
-  local value = ARGV[2 + i]
-  if #value >= ${ECHO_MIN_BYTES} and echo[value] == nil then echo[value] = i end
-end
-if joins ~= nil then
-  for j, join in ipairs(joins) do
-    local value = B[join[1]]
-    if echo[value] == nil then echo[value] = #blobNames + j end
-  end
-end
-local function entity(present_, key)
-  if not present_ then return {} end
-  local flat = redis.call('HGETALL', key)
-  for i = 2, #flat, 2 do
-    local index = echo[flat[i]]
-    if index ~= nil then flat[i] = index end
-  end
-  return flat
-end
-local data = outcome.data
-return {
-  'ok',
-  outcome.slot,
-  outcome.meta or '',
-  data and (echo[data] or data) or '',
-  outcome.allocated,
-  entity(outcome.run, RUN),
-  entity(outcome.stepId, K.step(runId, outcome.stepId or '')),
-  entity(outcome.hookId, K.hook(runId, outcome.hookId or '')),
-  entity(outcome.waitId, K.wait(runId, outcome.waitId or '')),
-  outcome.stepCreated and 1 or 0,
-}
+after_commit(run, outcome)
+return reply_of(outcome, 0)
 `;
+
+const CREATE_EVENT_BODY =
+  CREATE_EVENT_SETUP + EVENT_HANDLERS + CREATE_EVENT_MAIN;
 
 export const CREATE_EVENT_SOURCE = [
   luaKeysFor(LUA_STORAGE, CREATE_EVENT_BODY),
