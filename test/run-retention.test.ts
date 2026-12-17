@@ -2,7 +2,8 @@
  * The deletion settings (`retention`: `deleteDataAfterMs`,
  * `deleteRunAfterMs`), driven by maintenance (`lua/run-retention.ts`).
  * Writers skip their workers; each maintainer is one process with its own
- * connection and a World clock the test sets. Nothing here sleeps.
+ * connection and a World clock the test sets. Nothing here sleeps for a
+ * setting to pass.
  */
 import {
   IN_BAND_SEQ_AT_RUN_CREATION,
@@ -23,7 +24,10 @@ import type { RedisWorld } from '../src/index.js';
 import { createKeys, type Keys } from '../src/keys.js';
 import { QUEUE_CLAIM } from '../src/lua/queue.js';
 import { PURGE_PAGE_LIMIT } from '../src/lua/retention.js';
-import { RETENTION_RECHECK_MS } from '../src/lua/run-retention.js';
+import {
+  DELETED_RUN_FENCE_MS,
+  RETENTION_RECHECK_MS,
+} from '../src/lua/run-retention.js';
 import {
   createMaintenance,
   type Maintenance,
@@ -714,7 +718,7 @@ describe('deleteRunAfterMs', () => {
     };
     const notFound = { name: 'WorkflowRunNotFoundError' };
     expect(refusals).toEqual({
-      // The start-hook fence's permanent answer: the SDK takes it as final.
+      // The start-hook fence's answer: the SDK takes it as final.
       run_created: cancelled,
       run_started: cancelled,
       step_created: notFound,
@@ -726,6 +730,54 @@ describe('deleteRunAfterMs', () => {
       'stream write': { resolved: 'void' },
       queue: { resolved: 'value' },
     });
+  });
+
+  it('keeps the fence for a set time; after it, nothing of the prefix names the run', async () => {
+    const t = fixture();
+    const never = fixture();
+    const settings = { deleteRunAfterMs: HOUR };
+    const m = maintainer(t.prefix, settings);
+    const n = maintainer(never.prefix, settings);
+    await m.turn();
+    await n.turn();
+    const { runId, hook } = await seed(t, {
+      at: -2 * HOUR,
+      steps: 2,
+      hook: {},
+      wait: true,
+      stream: true,
+      message: 'delayed',
+    });
+    expect(removedBy(await drain(m), 'deleteRuns')).toBe(1);
+    await drain(n);
+    const fence = t.keys.runPurge(runId);
+    const ttl = await redis.pttl(fence);
+    expect(ttl).toBeGreaterThan(DELETED_RUN_FENCE_MS - MINUTE);
+    expect(ttl).toBeLessThanOrEqual(DELETED_RUN_FENCE_MS);
+    // The fence is the only key the deletion gave a lifetime.
+    for (const key of await keysOf(t.prefix)) {
+      if (key !== fence && !key.includes(':receipt:'))
+        expect(await redis.pttl(key), key).toBe(-1);
+    }
+    // At its end Redis removes it, and the prefix is the one that never
+    // had the run (but for the purge's one-time inventory mark).
+    await redis.pexpire(fence, 1);
+    await vi.waitFor(async () => expect(await redis.exists(fence)).toBe(0));
+    for (const id of [runId, hook!.hookId, hook!.token]) {
+      expect(await stateNaming(t.prefix, id), id).toEqual(new Map());
+    }
+    expect(diff(await shapeOf(t.prefix), await shapeOf(never.prefix))).toEqual({
+      ':purge-backfill': ['string:', undefined],
+    });
+    expect(await readable(t, runId)).toMatchObject({
+      name: 'WorkflowRunNotFoundError',
+    });
+    m.at = realNow() + 1000 * 24 * HOUR;
+    const later = await drain(m);
+    expect(removedBy(later, 'deleteRuns')).toBe(0);
+    expect((await keysOf(t.prefix)).filter((k) => k.includes(runId))).toEqual(
+      []
+    );
   });
 
   it('never removes a token or hook id that another run holds now', async () => {
@@ -920,6 +972,8 @@ describe('deleteRunAfterMs', () => {
       expect(page.examined).toBeLessThanOrEqual(3);
       if (await redis.hexists(t.keys.runPurge(runId), 'dphase')) {
         sealedSeen = true;
+        // A deletion in progress never expires: only its finished fence.
+        expect(await redis.pttl(t.keys.runPurge(runId))).toBe(-1);
         expect(await readable(t, runId)).toMatchObject({
           name: 'WorkflowRunNotFoundError',
         });

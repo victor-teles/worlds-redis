@@ -447,8 +447,9 @@ local function pin_streams(owned)
 end
 
 H.run_created = function()
-  -- An id deleted whole (lua/run-retention.ts) is never created again, as
-  -- for a pruned candidate below; checked before any write.
+  -- An id deleted whole (lua/run-retention.ts) is not created again while
+  -- its fence lasts, as for a pruned candidate below; checked before any
+  -- write.
   if S.run_deleted(runId) then return nil, candidate_cancelled() end
   local exists = redis.call('EXISTS', RUN) == 1
   if req.startHook ~= nil then

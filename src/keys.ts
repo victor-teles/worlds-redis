@@ -60,8 +60,9 @@ export interface Keys {
    * (`expiredAt`, `origin`, `phase`, `cursor`, `unresolved`, `done`, and
    * the deletion preflight's `pre*` fields); see `lua/retention.ts`. For a
    * run deleted whole (`lua/run-retention.ts`): `deletedAt` and that
-   * deletion's progress, then only `expiredAt` and `deletedAt`, kept as the
-   * fence that keeps the id from being created or written again.
+   * deletion's progress, then only `expiredAt` and `deletedAt`: the fence
+   * that keeps the id from being created or written again, until it
+   * expires (`DELETED_RUN_FENCE_MS`).
    */
   runPurge(runId: string): string;
   /** zset (lex): queue message ids written for the run (`runId` field). */

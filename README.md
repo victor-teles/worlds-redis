@@ -1212,27 +1212,34 @@ each step resumable by any process:
    resumes, hooks and their indexes.
 
 What a deleted run leaves is its purge record, `<prefix>:{runId}:purge`,
-cut down to `expiredAt` and `deletedAt`. It keeps the id from being used
-again. The full key-by-key list is in `src/lua/run-retention.ts`. Other
+cut down to `expiredAt` and `deletedAt`, for 30 days. While it is there, a
+writer that still holds the id (a step that outlived its run, a retried
+start) is refused, as in the table below, instead of writing keys nothing
+would delete. Redis expires the record 30 days after the deletion; from
+then on no key of the prefix names the run, and its id reads and is written
+as one that was never used. The full key-by-key list is in
+`src/lua/run-retention.ts`. Other
 runs' own records can still name a deleted run: a run whose hook the
 deleted run force-claimed keeps its `claimed` record and `hook_disposed`
 event, and payloads can hold run ids.
 
-After deletion:
+After deletion, while that record lasts:
 
-| Call                                                                                         | Answer                                                                          |
-| -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| `runs.get`, `events.create` (`step_*`, `hook_*`, `wait_*`, `run_failed`, `run_cancelled`, …) | `WorkflowRunNotFoundError`; nothing written                                     |
-| `runs.list`, `hooks.list`                                                                    | The run and its hooks are not listed                                            |
-| `hooks.get`, `hooks.getByToken`                                                              | Not found                                                                       |
-| `events.create` `run_created`, resilient `run_started`                                       | 409 `START_HOOK_CANDIDATE_CANCELLED` (permanent): the id is never created again |
-| `runs.deleteDataMany`                                                                        | `not_found`                                                                     |
-| A stream write, a snapshot                                                                   | Dropped, as for a run whose data expired                                        |
-| `queue()` for the run                                                                        | Not stored; a queued message is discarded when claimed                          |
+| Call                                                                                         | Answer                                                            |
+| -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `runs.get`, `events.create` (`step_*`, `hook_*`, `wait_*`, `run_failed`, `run_cancelled`, …) | `WorkflowRunNotFoundError`; nothing written                       |
+| `runs.list`, `hooks.list`                                                                    | The run and its hooks are not listed                              |
+| `hooks.get`, `hooks.getByToken`                                                              | Not found                                                         |
+| `events.create` `run_created`, resilient `run_started`                                       | 409 `START_HOOK_CANDIDATE_CANCELLED`: the id is not created again |
+| `runs.deleteDataMany`                                                                        | `not_found`                                                       |
+| A stream write, a snapshot                                                                   | Dropped, as for a run whose data expired                          |
+| `queue()` for the run                                                                        | Not stored; a queued message is discarded when claimed            |
 
-A parent that awaits a child after the child was deleted gets not found.
-Set `deleteRunAfterMs` longer than any parent waits for its children's
-results.
+Whatever reads a run after it finished must do so within the setting: a
+caller that asks for a result (`getRun(id).returnValue`), a dashboard, a
+parent that awaits a child. After `deleteDataAfterMs` the run's input and
+result are gone; after `deleteRunAfterMs` the run is, and the read gets not
+found. Set each longer than the slowest of those readers.
 
 **Enabling deletes old runs at once.** The first maintenance turn with a
 setting indexes every finished run already on the prefix
@@ -1280,9 +1287,9 @@ pnpm bench -t footprint` against the same bench with the setting off, Redis
 - A run whose data `deleteDataAfterMs` deleted moves to an entry of the
   same kind in `<prefix>:run-kept`, which stays until `deleteRunAfterMs`
   deletes the run (for good, with `deleteDataAfterMs` alone).
-- After `deleteRunAfterMs`, a run keeps one key: 200 bytes (7.0.15) or 176
-  bytes (8.2.3), against 24 to 27 KB kept by deleting the data of a
-  15-step run.
+- After `deleteRunAfterMs`, a run keeps one key for 30 days: 200 bytes
+  (7.0.15) or 176 bytes (8.2.3), against 24 to 27 KB kept by deleting the
+  data of a 15-step run. After the 30 days it keeps nothing.
 
 ### Run encryption
 
@@ -1589,8 +1596,8 @@ upstream test workflows (payloads of a few dozen bytes). Redis bytes are
   Runs with large payloads free most of their bytes. Without
   `deleteRunAfterMs`, plan capacity for the records of every run ever
   started on the prefix, and prune on a schedule. With it, a deleted run
-  keeps one key of about 200 bytes, and each finished run waiting for it
-  costs about 130 bytes of index.
+  keeps one key of about 200 bytes for 30 days and then nothing, and each
+  finished run waiting for it costs about 130 bytes of index.
 - **Queue messages and receipts** do not accumulate: a delivered message
   is deleted, and receipts expire.
 

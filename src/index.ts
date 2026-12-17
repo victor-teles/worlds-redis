@@ -195,7 +195,11 @@ function encryptionOf(options: RedisWorldOptions) {
 }
 
 export default createWorld;
-export type { RedisWorldConfig, RedisWorldOptions } from './config.js';
+export type {
+  RedisWorldConfig,
+  RedisWorldOptions,
+  RetentionConfig,
+} from './config.js';
 export {
   type ConsumerHealth,
   DIAGNOSTIC_METRICS,

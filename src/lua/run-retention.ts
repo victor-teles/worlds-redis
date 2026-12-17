@@ -50,13 +50,15 @@
  * 4. The seal, one script: the run's record and every index that lists it
  *    go, and its purge record gets `deletedAt`. From here the run reads as
  *    one that never existed, and its purge record is the fence that keeps
- *    its id from ever being created or written again (`S.run_deleted`,
+ *    its id from being created or written again (`S.run_deleted`,
  *    `run_expired`).
  * 5. The rest of its keys, in pages (`dphase`): correlation lists, waits,
  *    tombstones and hooks by the correlation ids its log names (the log's
  *    slots are dense from 1 to the run's `seq`, kept as `dseq` at the
  *    seal), then steps, resumes, and the remaining sets; the purge record
- *    is cut down to `expiredAt` and `deletedAt`.
+ *    is cut down to `expiredAt` and `deletedAt` and given a lifetime of
+ *    `DELETED_RUN_FENCE_MS`. Redis removes it then, and nothing of the run
+ *    is left: its id reads, and is written, as one never used.
  *
  * Each page examines at most its budget of items, except where Redis
  * returns a small set whole (`SSCAN` of a run's stream names, as in the
@@ -80,7 +82,8 @@
  * | `{run}:streams`                          | step 5 (its names in step 3)                      |
  * | `{run}:orch`, `{run}:cleanup`            | at the seal                                       |
  * | `{run}:msgs`                             | emptied by the purge; deleted in step 5           |
- * | `{run}:purge`                            | KEPT as the fence: `expiredAt`, `deletedAt`       |
+ * | `{run}:purge`                            | the fence (`expiredAt`, `deletedAt`): expires     |
+ * |                                          |   `DELETED_RUN_FENCE_MS` after the deletion       |
  * | `runs`, `runs:s:*`, `runs:n:*`, `runs:ns:*` | at the seal                                    |
  * | `hooks`, `hook-id:*`, `hook-token:*`     | with each hook, only while they name it; the     |
  * |                                          |   start hook's id and token at the seal           |
@@ -115,6 +118,15 @@ import { luaLiteral } from './storage.js';
  * names is not provably its own, waits before maintenance looks again.
  */
 export const RETENTION_RECHECK_MS = 60 * 60 * 1000;
+
+/**
+ * How long a deleted run's fence outlives it, as a Redis key lifetime: the
+ * time in which a writer that still holds the id (a step that outlived its
+ * run, a redelivered message, a retried start) is refused instead of
+ * writing keys nothing would delete. As long as the longest hook token
+ * retention. Without an end, every run ever deleted would keep a key.
+ */
+export const DELETED_RUN_FENCE_MS = 30 * 24 * 60 * 60 * 1000;
 
 /*
  * ARGV[1] prefix, ARGV[2] task (`data`, `runs` or `backfill`), ARGV[3] the
@@ -429,10 +441,11 @@ local function finish_deletion(runId, room)
     else
       redis.call('DEL', K.created(runId), K.runStreams(runId), K.runMessages(runId), K.steps(runId),
         K.runResumes(runId), K.runHooks(runId), K.waits(runId), K.snapshot(runId), K.runCleanup(runId))
-      -- The fence: its id is never created or written again.
+      -- The fence: while it lasts, its id is not created or written again.
       local expiredAt = d[3] or d[4]
       redis.call('DEL', P)
       redis.call('HSET', P, 'expiredAt', expiredAt, 'deletedAt', d[4])
+      redis.call('PEXPIRE', P, ${DELETED_RUN_FENCE_MS})
       redis.call('ZREM', DELETING, runId)
       return examined + 1, 'deleted'
     end
