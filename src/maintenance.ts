@@ -114,7 +114,11 @@ export function createMaintenance(ctx: WorldContext): Maintenance {
   let started = false;
   let announced = false;
 
-  /** One line, once, when this process first runs a deletion setting. */
+  /**
+   * One line, once, when this process first runs a deletion setting. On
+   * stderr, as every log line of this World: a CLI that loads it
+   * (`workflow health --json`) prints its answer on stdout.
+   */
   function announce() {
     if (announced) return;
     announced = true;
@@ -125,7 +129,7 @@ export function createMaintenance(ctx: WorldContext): Maintenance {
         `finished runs whole ${duration(deleteRunAfterMs)} after they finished (deleteRunAfterMs)`,
     ].filter(Boolean);
     if (settings.length === 0) return;
-    console.info(
+    console.warn(
       `[better-world-redis] maintenance deletes ${settings.join(', and ')}; any maintaining process with a shorter setting deletes sooner`
     );
   }
