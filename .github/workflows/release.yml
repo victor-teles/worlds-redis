@@ -7,8 +7,10 @@ name: Release
 #
 # The version comes from the tag (v1.2.3 -> 1.2.3): CI stamps it into
 # package.json before packing and publishing, so package.json's committed
-# version is never bumped by hand. A prerelease version (1.2.3-beta.0) goes
-# to the `next` dist-tag; any other goes to `latest`.
+# version is never bumped by hand. After a successful publish, `bump`
+# commits the version to package.json on the default branch. A prerelease
+# version (1.2.3-beta.0) goes to the `next` dist-tag; any other goes to
+# `latest`.
 #
 # Auth: npm trusted publishing (OIDC), with no long-lived token. Set it up on
 # npmjs.com under the package's Settings -> Trusted publishing, with this
@@ -23,8 +25,8 @@ name: Release
 # tarball). `gate` publishes only when both succeeded and the smoke
 # evidence names this commit, a clean tree, the tag's version and a
 # nonempty, failure-free test run; a failed, cancelled, skipped or missing
-# job blocks (scripts/release-gate.mjs). Only `publish` holds write or
-# publish credentials, and it rebuilds the package itself from a fresh
+# job blocks (scripts/release-gate.mjs). Only `publish` holds publish
+# credentials and only `bump` may push, and `publish` rebuilds the package itself from a fresh
 # checkout: it consumes nothing the other jobs produced, neither an
 # artifact nor a dependency cache.
 
@@ -157,8 +159,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      # The GitHub release.
-      contents: write
+      contents: read
       # npm trusted publishing and provenance.
       id-token: write
 
@@ -188,8 +189,8 @@ jobs:
           version="${BASH_REMATCH[1]}"
           npm pkg set version="$version"
           case "$version" in
-            *-*) echo "dist-tag=next" >> "$GITHUB_OUTPUT"; echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
-            *) echo "dist-tag=latest" >> "$GITHUB_OUTPUT"; echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+            *-*) echo "dist-tag=next" >> "$GITHUB_OUTPUT" ;;
+            *) echo "dist-tag=latest" >> "$GITHUB_OUTPUT" ;;
           esac
 
       - name: Build
@@ -213,12 +214,36 @@ jobs:
         # skip pnpm's branch and clean-tree checks.
         run: pnpm publish --no-git-checks --tag "$DIST_TAG"
 
-      - name: Create the GitHub release
+  bump:
+    name: Commit the version bump
+    # Only after a successful publish: package.json on the default branch
+    # then names the version that is on npm.
+    needs: [publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # Pushes the bump commit. No npm credential reaches this job, and it
+      # runs no repository code, only `npm pkg set` and git.
+      contents: write
+    steps:
+      - name: Checkout the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Commit the tag's version to package.json
         env:
-          GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+          BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          flags=(--verify-tag --generate-notes)
-          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
-          gh release create "$TAG" "${flags[@]}"
+          version="${TAG#v}"
+          npm pkg set version="$version"
+          if git diff --quiet -- package.json; then
+            echo "package.json is already at $version"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(release): v$version" -- package.json
+          # A push with the workflow token starts no other workflow run.
+          git push origin "HEAD:$BRANCH"

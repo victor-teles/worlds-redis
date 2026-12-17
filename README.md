@@ -1768,7 +1768,8 @@ no test needs it at the pinned commit.
 
 `.github/workflows/release.yml` runs on a version tag (`v1.2.3`). The version
 comes from the tag: CI stamps it into `package.json` when packing and
-publishing, so release by pushing a tag, with no version bump commit:
+publishing, so release by pushing a tag, with no version bump commit of
+your own; after a successful publish, `bump` commits it to the default branch:
 
 ```bash
 git tag v1.2.3 && git push origin v1.2.3
@@ -1776,12 +1777,13 @@ git tag v1.2.3 && git push origin v1.2.3
 
 Every job checks out the tagged commit:
 
-| Job       | Needs                    | Permissions                   | What it does                                                                                                                                                                                                                                                                |
-| --------- | ------------------------ | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `check`   | —                        | `contents: read`              | The CI workflow: both Redis lines with the fault suite, and the soak smoke on both                                                                                                                                                                                          |
-| `smoke`   | —                        | `contents: read`, no token    | `pnpm e2e -- --app nextjs-turbopack --vm node --lane prod` with `--expect-commit`, `--package-version` and `--evidence`. Clones and builds the pinned upstream from scratch, with no cache                                                                                  |
-| `gate`    | `check`, `smoke`         | `contents: read`, no token    | Runs even after a failure. Publishes only when `check` and `smoke` both succeeded and the evidence names the tagged commit, a clean tree, the tag's version (packed and installed), a tarball digest and a nonempty run with no failure (`scripts/release-gate.mjs decide`) |
-| `publish` | `check`, `smoke`, `gate` | `contents: write`, `id-token` | Stamps the tag's version into `package.json`, rebuilds from a fresh checkout and publishes with npm provenance                                                                                                                                                              |
+| Job       | Needs                    | Permissions                  | What it does                                                                                                                                                                                                                                                                |
+| --------- | ------------------------ | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `check`   | —                        | `contents: read`             | The CI workflow: both Redis lines with the fault suite, and the soak smoke on both                                                                                                                                                                                          |
+| `smoke`   | —                        | `contents: read`, no token   | `pnpm e2e -- --app nextjs-turbopack --vm node --lane prod` with `--expect-commit`, `--package-version` and `--evidence`. Clones and builds the pinned upstream from scratch, with no cache                                                                                  |
+| `gate`    | `check`, `smoke`         | `contents: read`, no token   | Runs even after a failure. Publishes only when `check` and `smoke` both succeeded and the evidence names the tagged commit, a clean tree, the tag's version (packed and installed), a tarball digest and a nonempty run with no failure (`scripts/release-gate.mjs decide`) |
+| `publish` | `check`, `smoke`, `gate` | `contents: read`, `id-token` | Stamps the tag's version into `package.json`, rebuilds from a fresh checkout and publishes with npm provenance                                                                                                                                                              |
+| `bump`    | `publish`                | `contents: write`, no secret | Commits the tag's version to `package.json` on the default branch (`chore(release): v1.2.3`), unless it is already there                                                                                                                                                    |
 
 A failed, cancelled, skipped or missing gate blocks publishing. No
 validation job holds a write permission or a secret, and the jobs that run
