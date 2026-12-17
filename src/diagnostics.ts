@@ -2,6 +2,7 @@ import type { Redis } from 'ioredis';
 import type { RedisWorldConfig } from './config.js';
 import type { Keys } from './keys.js';
 import { QUEUE_HEALTH } from './lua/queue.js';
+import type { MaintenanceTask } from './maintenance.js';
 import type {
   FailureReason,
   ParkReason,
@@ -49,6 +50,8 @@ export const DIAGNOSTIC_METRICS = {
   'recovery.recovered': counter(),
   'maintenance.pages': counter({ task: maintenanceTasks() }),
   'maintenance.removed': counter({ task: maintenanceTasks() }),
+  // Runs a deletion setting kept: a stream not provably theirs.
+  'maintenance.unresolved': counter({ task: ['deleteData', 'deleteRuns'] }),
   'maintenance.failures': counter(),
   // Sampled every `sampleIntervalMs` (see `RedisWorldHealth`).
   'health.live': gauge('flag'),
@@ -172,8 +175,16 @@ function redriveStatuses(): readonly RedriveStatus[] {
   ];
 }
 
-function maintenanceTasks() {
-  return ['cleanup', 'expire', 'backfill', 'purge'] as const;
+function maintenanceTasks(): readonly MaintenanceTask[] {
+  return [
+    'cleanup',
+    'expire',
+    'backfill',
+    'purge',
+    'deleteData',
+    'deleteRuns',
+    'finishedBackfill',
+  ];
 }
 
 type NamesOf<K extends DiagnosticKind> = {

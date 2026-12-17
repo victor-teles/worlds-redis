@@ -1,12 +1,13 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { IN_BAND_SEQ_AT_RUN_CREATION } from '@workflow/world';
 import {
   createFetcher,
   startServer,
 } from '@workflow/world-testing/dist/src/util.mjs';
 import { Redis } from 'ioredis';
-import { expect, inject, test } from 'vitest';
+import { expect, inject, test, vi } from 'vitest';
 import { createWorld } from '../src/index.js';
 import { newRunId, uniquePrefix } from '../test/helpers.js';
 import { createOf, event } from '../test/storage-helpers.js';
@@ -31,6 +32,12 @@ import { createOf, event } from '../test/storage-helpers.js';
  * `BENCH_FOOTPRINT_SCENARIOS` picks scenarios by name, and
  * `BENCH_FOOTPRINT_HEAP_PROFILE=1` samples the app process's allocations
  * and reports their bytes by the package that made them.
+ *
+ * `BENCH_FOOTPRINT_RETENTION=on` gives the server process a deletion
+ * setting no run reaches during the bench (`deleteRunAfterMs`, 30 days):
+ * what the setting costs while nothing is due. Either way the report ends
+ * with what full deletion keeps per run (`afterDeleteRun`) and the finish
+ * script's Redis time with the finish index off and on (`finishCost`).
  */
 const FOOTPRINT = process.env.BENCH_FOOTPRINT === '1';
 const RUNS = Number(process.env.BENCH_FOOTPRINT_RUNS ?? 200);
@@ -84,6 +91,8 @@ const SCENARIOS: Scenario[] = [
     process.env.BENCH_FOOTPRINT_SCENARIOS.split(',').includes(s.name)
 );
 const HEAP_PROFILE = process.env.BENCH_FOOTPRINT_HEAP_PROFILE === '1';
+const RETENTION = process.env.BENCH_FOOTPRINT_RETENTION === 'on';
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 type Usage = Record<string, { keys: number; bytes: number }>;
 
@@ -302,6 +311,161 @@ async function runAll(
   return runIds;
 }
 
+/**
+ * Every run on the prefix deleted whole by a process with
+ * `deleteRunAfterMs`, its clock a day ahead: what stays per run.
+ */
+async function deleteWhole(redis: Redis, url: string, prefix: string) {
+  const offset = 2 * DAY_MS;
+  const realNow = Date.now.bind(Date);
+  const clock = vi
+    .spyOn(Date, 'now')
+    .mockImplementation(() => realNow() + offset);
+  const world = createWorld({
+    url,
+    keyPrefix: prefix,
+    skipWorkers: true,
+    retention: { deleteRunAfterMs: DAY_MS },
+  });
+  try {
+    const runs = await redis.zcard(`${prefix}:runs`);
+    let deleted = 0;
+    for (let turn = 0; turn < 100_000; turn++) {
+      const { status, pages } = await world.runMaintenance();
+      for (const page of pages) {
+        if (page.task === 'deleteRuns') deleted += page.removed;
+      }
+      if (status === 'idle') break;
+    }
+    const usage = await usageOf(redis, prefix);
+    const perRunKinds = Object.entries(usage).filter(([kind]) =>
+      kind.startsWith('run:')
+    );
+    const bytes = perRunKinds.reduce((sum, [, row]) => sum + row.bytes, 0);
+    const keys = perRunKinds.reduce((sum, [, row]) => sum + row.keys, 0);
+    return {
+      runsBefore: runs,
+      runsDeleted: deleted,
+      runsLeft: await redis.zcard(`${prefix}:runs`),
+      keptKeysPerRun: Math.round((keys / Math.max(1, deleted)) * 100) / 100,
+      keptBytesPerRun: Math.round(bytes / Math.max(1, deleted)),
+      byKind: Object.fromEntries(perRunKinds),
+    };
+  } finally {
+    await world.close();
+    clock.mockRestore();
+  }
+}
+
+/**
+ * The finish script's Redis time (`INFO commandstats`, EVALSHA µs per
+ * call) for `count` finishes with the finish index off (no process has a
+ * deletion setting) and on, in alternating rounds; and the index's bytes.
+ * `existsZaddUsPerFinish`: the µs of the EXISTS and ZADD commands the
+ * scripts ran (commandstats counts a script's commands too), which is
+ * where the index's work is, without the whole script's noise.
+ */
+async function finishCost(redis: Redis, url: string, count = 2000) {
+  const prefix = uniquePrefix('footprint-finish');
+  const world = createWorld({ url, keyPrefix: prefix, skipWorkers: true });
+  const create = createOf(world);
+  const specVersion = 9;
+  const evalUsec = async () => {
+    const stats = await redis.info('commandstats');
+    const usec = (command: string) =>
+      Number(
+        new RegExp(`cmdstat_${command}:calls=\\d+,usec=(\\d+)`).exec(
+          stats
+        )?.[1] ?? 0
+      );
+    const row = /cmdstat_evalsha:calls=(\d+),usec=(\d+)/.exec(stats);
+    return {
+      calls: Number(row?.[1] ?? 0),
+      usec: Number(row?.[2] ?? 0),
+      indexUsec: usec('exists') + usec('zadd'),
+    };
+  };
+  const rounds: {
+    on: boolean;
+    usPerFinish: number;
+    existsZaddUsPerFinish: number;
+  }[] = [];
+  let indexBytesPerRun = 0;
+  for (const on of [false, true, false, true, false, true, false, true]) {
+    if (on) await redis.set(`${prefix}:retention-on`, '1');
+    else await redis.del(`${prefix}:retention-on`, `${prefix}:run-finished`);
+    const runIds = Array.from({ length: count }, () => newRunId());
+    for (const runId of runIds) {
+      await create(
+        runId,
+        event('run_created', {
+          specVersion,
+          eventData: {
+            deploymentId: 'dpl_bench',
+            workflowName: 'wf',
+            input: [],
+          },
+        })
+      );
+      await create(runId, event('run_started', { specVersion }), {
+        inBand: true,
+        expectedSeqInBand: IN_BAND_SEQ_AT_RUN_CREATION,
+      });
+    }
+    await redis.config('RESETSTAT');
+    const before = await evalUsec();
+    for (const runId of runIds) {
+      await create(
+        runId,
+        event('run_completed', { specVersion, eventData: { output: [] } })
+      );
+    }
+    const after = await evalUsec();
+    rounds.push({
+      on,
+      usPerFinish:
+        Math.round(
+          ((after.usec - before.usec) / (after.calls - before.calls)) * 10
+        ) / 10,
+      existsZaddUsPerFinish:
+        Math.round(((after.indexUsec - before.indexUsec) / count) * 100) / 100,
+    });
+    if (on) {
+      indexBytesPerRun = Math.round(
+        Number(
+          await redis.call(
+            'MEMORY',
+            'USAGE',
+            `${prefix}:run-finished`,
+            'SAMPLES',
+            0
+          )
+        ) / count
+      );
+    }
+  }
+  await world.close();
+  const median = (
+    on: boolean,
+    field: 'usPerFinish' | 'existsZaddUsPerFinish' = 'usPerFinish'
+  ) => {
+    const values = rounds
+      .filter((r) => r.on === on)
+      .map((r) => r[field])
+      .sort((a, b) => a - b);
+    return values[Math.floor(values.length / 2)];
+  };
+  return {
+    finishesPerRound: count,
+    rounds,
+    medianUsPerFinishOff: median(false),
+    medianUsPerFinishOn: median(true),
+    medianExistsZaddUsOff: median(false, 'existsZaddUsPerFinish'),
+    medianExistsZaddUsOn: median(true, 'existsZaddUsPerFinish'),
+    indexBytesPerRun,
+  };
+}
+
 test.runIf(FOOTPRINT)(
   'footprint: what a run costs in Redis and in the app process',
   { timeout: 60 * 60_000 },
@@ -320,6 +484,9 @@ test.runIf(FOOTPRINT)(
         world: isRedis ? './dist/index.js' : WORLD,
         env: {
           WORKFLOW_REDIS_KEY_PREFIX: prefix,
+          ...(RETENTION && {
+            WORKFLOW_REDIS_DELETE_RUNS_AFTER_MS: String(30 * DAY_MS),
+          }),
           NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import ${pathToFileURL(preload).href}`,
         },
       })
@@ -356,6 +523,7 @@ test.runIf(FOOTPRINT)(
       world: WORLD,
       redisVersion: /redis_version:(\S+)/.exec(await redis.info('server'))?.[1],
       redisConfig: Object.fromEntries(REDIS_CONFIG),
+      retention: RETENTION ? { deleteRunAfterMs: 30 * DAY_MS } : 'off',
       runsPerScenario: RUNS,
     };
 
@@ -556,6 +724,11 @@ test.runIf(FOOTPRINT)(
       };
       console.log(JSON.stringify(report.payloadAmplification));
       await amplified.close();
+
+      report.afterDeleteRun = await deleteWhole(redis, url, prefix);
+      console.log(JSON.stringify(report.afterDeleteRun));
+      report.finishCost = await finishCost(redis, url);
+      console.log(JSON.stringify(report.finishCost));
     }
 
     if (HEAP_PROFILE) {

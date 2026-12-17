@@ -63,6 +63,25 @@ export interface RedisWorldConfig {
    * "Health and diagnostics".
    */
   diagnostics?: DiagnosticsConfig;
+  /**
+   * Opt-in deletion of finished runs by this process's maintenance; both
+   * unset (the default), nothing is deleted. See the README's "Data
+   * retention and pruning".
+   */
+  retention: RetentionConfig;
+}
+
+/**
+ * How long after a run finished (its `completedAt`, World clock) this
+ * process's maintenance deletes it. Each is at least
+ * {@link MIN_RETENTION_MS}; with both, `deleteRunAfterMs` is at least
+ * `deleteDataAfterMs`.
+ */
+export interface RetentionConfig {
+  /** Delete a finished run's payloads this long after it finished (ms). Records stay. */
+  deleteDataAfterMs?: number;
+  /** Delete everything about a finished run this long after it finished (ms). */
+  deleteRunAfterMs?: number;
 }
 
 export type DeploymentRouting = 'shared' | 'strict';
@@ -91,6 +110,16 @@ export const DEFAULT_RECOVERY_INTERVAL_MS = 60_000;
 export const DEFAULT_RECOVERY_GRACE_MS = 15_000;
 export const DEFAULT_DIAGNOSTICS_FLUSH_INTERVAL_MS = 10_000;
 export const DEFAULT_DIAGNOSTICS_SAMPLE_INTERVAL_MS = 60_000;
+/**
+ * The shortest deletion setting. Zero retention already deletes at once,
+ * and a caller that reads a result right after the finish must find it.
+ */
+export const MIN_RETENTION_MS = 60_000;
+/**
+ * The longest deletion setting: the largest offset a JavaScript `Date`
+ * can hold. The value is compared with timestamps, never used as a timer.
+ */
+export const MAX_RETENTION_MS = 8_640_000_000_000_000;
 
 /**
  * A deployment id strict routing accepts. The Lua `routable` check in
@@ -237,10 +266,12 @@ export function resolveConfig(
       ) ??
       DEFAULT_RECOVERY_GRACE_MS
   );
+  const retention = resolveRetention(options.retention, env);
   return {
     ...(options.diagnostics && {
       diagnostics: resolveDiagnostics(options.diagnostics),
     }),
+    retention,
     url:
       options.url ??
       nonEmpty(env.WORKFLOW_REDIS_URL) ??
@@ -291,6 +322,68 @@ function resolveDiagnostics(options: DiagnosticsOptions): DiagnosticsConfig {
       options.sampleIntervalMs ?? DEFAULT_DIAGNOSTICS_SAMPLE_INTERVAL_MS
     ),
   };
+}
+
+/**
+ * Each setting from its option, else its environment variable. A value
+ * that is set but invalid throws: a typo must neither turn deletion off nor
+ * make it delete sooner.
+ */
+function resolveRetention(
+  options: RetentionConfig | undefined,
+  env: Env
+): RetentionConfig {
+  if (
+    options !== undefined &&
+    (options === null || typeof options !== 'object')
+  ) {
+    throw new Error('retention must be an object');
+  }
+  const setting = (
+    name: keyof RetentionConfig,
+    envName: string
+  ): number | undefined => {
+    const option = options?.[name];
+    if (option !== undefined) return retentionMs(`retention.${name}`, option);
+    const raw = env[envName];
+    if (raw === undefined || raw.trim() === '') return undefined;
+    return retentionMs(envName, /^\d+$/.test(raw.trim()) ? Number(raw) : raw);
+  };
+  const deleteDataAfterMs = setting(
+    'deleteDataAfterMs',
+    'WORKFLOW_REDIS_DELETE_RUN_DATA_AFTER_MS'
+  );
+  const deleteRunAfterMs = setting(
+    'deleteRunAfterMs',
+    'WORKFLOW_REDIS_DELETE_RUNS_AFTER_MS'
+  );
+  if (
+    deleteDataAfterMs !== undefined &&
+    deleteRunAfterMs !== undefined &&
+    deleteRunAfterMs < deleteDataAfterMs
+  ) {
+    throw new Error(
+      `Invalid retention: deleteRunAfterMs (${deleteRunAfterMs}) must be at least deleteDataAfterMs (${deleteDataAfterMs})`
+    );
+  }
+  return {
+    ...(deleteDataAfterMs !== undefined && { deleteDataAfterMs }),
+    ...(deleteRunAfterMs !== undefined && { deleteRunAfterMs }),
+  };
+}
+
+function retentionMs(name: string, value: unknown): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < MIN_RETENTION_MS ||
+    value > MAX_RETENTION_MS
+  ) {
+    throw new Error(
+      `Invalid ${name} ${JSON.stringify(value) ?? String(value)}: use an integer number of milliseconds from ${MIN_RETENTION_MS} (one minute) to ${MAX_RETENTION_MS}`
+    );
+  }
+  return value;
 }
 
 function timerOption(name: string, value: number): number {

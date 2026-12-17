@@ -49,33 +49,39 @@ A local Redis for development:
 docker compose up -d   # redis:7-alpine with AOF on, port 6379
 ```
 
+A complete app is in [`examples/hono-orders`](examples/hono-orders): a Hono
+API on Nitro with an order workflow that uses steps, `sleep()`, an approval
+hook, `experimental_rateLimit()` and a progress stream, all on this World.
+
 ## Configuration
 
 Options passed to `createWorld()` win over the environment, which wins over
 the defaults.
 
-| Environment variable                        | Option                      | Default                  | Purpose                                                                                                 |
-| ------------------------------------------- | --------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------- |
-| `WORKFLOW_REDIS_URL`, then `REDIS_URL`      | `url`                       | `redis://localhost:6379` | Connection URL (`rediss://` for TLS)                                                                    |
-| —                                           | `redis`                     | —                        | A caller-owned `ioredis` client. See [connection policy](#lost-redis-replies)                           |
-| `WORKFLOW_REDIS_KEY_PREFIX`                 | `keyPrefix`                 | `workflow`               | Namespace of every key. Two Worlds with different prefixes share nothing                                |
-| `WORKFLOW_REDIS_WORKER_CONCURRENCY`         | `workerConcurrency`         | `50`                     | Queue deliveries in flight per process                                                                  |
-| `WORKFLOW_REDIS_POLL_INTERVAL_MS`           | `pollIntervalMs`            | `500`                    | Fallback poll for due messages (pub/sub wakes consumers first)                                          |
-| `WORKFLOW_REDIS_VISIBILITY_TIMEOUT_MS`      | `visibilityTimeoutMs`       | `30000`                  | Delivery lease; renewed every third of it while a delivery runs                                         |
-| `WORKFLOW_REDIS_DELIVERY_TIMEOUT_MS`        | `deliveryTimeoutMs`         | `0` (none)               | Longest wait for one delivery's answer. See [delivery failures](#delivery-failures-and-parked-messages) |
-| `WORKFLOW_REDIS_DRAIN_TIMEOUT_MS`           | `drainTimeoutMs`            | `0` (cancel at once)     | How long `close()` lets active deliveries finish. See [shutdown](#shutdown-draining-and-lost-leases)    |
-| `WORKFLOW_REDIS_SKIP_WORKERS`               | `skipWorkers`               | off                      | `1`: this process never consumes queue messages                                                         |
-| `WORKFLOW_REDIS_DEPLOYMENT_ID`              | `deploymentId`              | `redis`                  | What `getDeploymentId()` returns. Recorded on each run and queued message                               |
-| `WORKFLOW_REDIS_DEPLOYMENT_ROUTING`         | `deploymentRouting`         | `shared`                 | `strict`: workers claim only their own deployment's messages. See [deployments](#deployments)           |
-| `WORKFLOW_REDIS_RECOVERY_INTERVAL_MS`       | `recoveryIntervalMs`        | `60000`                  | Period of the background recovery sweep; `0` turns it off. See [recovery](#recovery-of-lost-wakes)      |
-| `WORKFLOW_REDIS_RECOVERY_GRACE_MS`          | `recoveryGraceMs`           | `15000`                  | How old uncovered work must be before a sweep wakes its run                                             |
-| —                                           | `diagnostics`               | off                      | Opt-in signal sink and health sampling. See [health and diagnostics](#health-and-diagnostics)           |
-| `WORKFLOW_REDIS_ENCRYPTION_SCHEDULE`        | `encryption.schedule`       | off                      | Run encryption key schedule (JSON). See [run encryption](#run-encryption)                               |
-| `WORKFLOW_REDIS_ENCRYPTION_SCHEDULE_SHA256` | `encryption.scheduleSha256` | —                        | The schedule's pinned digest                                                                            |
-| `WORKFLOW_REDIS_ENCRYPTION_KEYS`            | `encryption.keys`           | —                        | Secret ring (JSON: version id → base64). Server-side secret store only                                  |
-| `WORKFLOW_LOCAL_BASE_URL`, `PORT`           | —                           | —                        | Where the queue delivers: `WORKFLOW_LOCAL_BASE_URL`, else `http://localhost:$PORT`                      |
-| `WORKFLOW_SPEC_VERSION`                     | —                           | `10`                     | `9` or `8` to create runs at that spec version                                                          |
-| `WORKFLOW_QUEUE_NAMESPACE`                  | —                           | —                        | Read through `@workflow/world`, as the first-party Worlds do                                            |
+| Environment variable                        | Option                        | Default                  | Purpose                                                                                                   |
+| ------------------------------------------- | ----------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------- |
+| `WORKFLOW_REDIS_URL`, then `REDIS_URL`      | `url`                         | `redis://localhost:6379` | Connection URL (`rediss://` for TLS)                                                                      |
+| —                                           | `redis`                       | —                        | A caller-owned `ioredis` client. See [connection policy](#lost-redis-replies)                             |
+| `WORKFLOW_REDIS_KEY_PREFIX`                 | `keyPrefix`                   | `workflow`               | Namespace of every key. Two Worlds with different prefixes share nothing                                  |
+| `WORKFLOW_REDIS_WORKER_CONCURRENCY`         | `workerConcurrency`           | `50`                     | Queue deliveries in flight per process                                                                    |
+| `WORKFLOW_REDIS_POLL_INTERVAL_MS`           | `pollIntervalMs`              | `500`                    | Fallback poll for due messages (pub/sub wakes consumers first)                                            |
+| `WORKFLOW_REDIS_VISIBILITY_TIMEOUT_MS`      | `visibilityTimeoutMs`         | `30000`                  | Delivery lease; renewed every third of it while a delivery runs                                           |
+| `WORKFLOW_REDIS_DELIVERY_TIMEOUT_MS`        | `deliveryTimeoutMs`           | `0` (none)               | Longest wait for one delivery's answer. See [delivery failures](#delivery-failures-and-parked-messages)   |
+| `WORKFLOW_REDIS_DRAIN_TIMEOUT_MS`           | `drainTimeoutMs`              | `0` (cancel at once)     | How long `close()` lets active deliveries finish. See [shutdown](#shutdown-draining-and-lost-leases)      |
+| `WORKFLOW_REDIS_SKIP_WORKERS`               | `skipWorkers`                 | off                      | `1`: this process never consumes queue messages                                                           |
+| `WORKFLOW_REDIS_DEPLOYMENT_ID`              | `deploymentId`                | `redis`                  | What `getDeploymentId()` returns. Recorded on each run and queued message                                 |
+| `WORKFLOW_REDIS_DEPLOYMENT_ROUTING`         | `deploymentRouting`           | `shared`                 | `strict`: workers claim only their own deployment's messages. See [deployments](#deployments)             |
+| `WORKFLOW_REDIS_RECOVERY_INTERVAL_MS`       | `recoveryIntervalMs`          | `60000`                  | Period of the background recovery sweep; `0` turns it off. See [recovery](#recovery-of-lost-wakes)        |
+| `WORKFLOW_REDIS_RECOVERY_GRACE_MS`          | `recoveryGraceMs`             | `15000`                  | How old uncovered work must be before a sweep wakes its run                                               |
+| `WORKFLOW_REDIS_DELETE_RUN_DATA_AFTER_MS`   | `retention.deleteDataAfterMs` | off                      | Delete a finished run's payloads this long after it finished. See [deletion settings](#deletion-settings) |
+| `WORKFLOW_REDIS_DELETE_RUNS_AFTER_MS`       | `retention.deleteRunAfterMs`  | off                      | Delete a finished run whole this long after it finished. See [deletion settings](#deletion-settings)      |
+| —                                           | `diagnostics`                 | off                      | Opt-in signal sink and health sampling. See [health and diagnostics](#health-and-diagnostics)             |
+| `WORKFLOW_REDIS_ENCRYPTION_SCHEDULE`        | `encryption.schedule`         | off                      | Run encryption key schedule (JSON). See [run encryption](#run-encryption)                                 |
+| `WORKFLOW_REDIS_ENCRYPTION_SCHEDULE_SHA256` | `encryption.scheduleSha256`   | —                        | The schedule's pinned digest                                                                              |
+| `WORKFLOW_REDIS_ENCRYPTION_KEYS`            | `encryption.keys`             | —                        | Secret ring (JSON: version id → base64). Server-side secret store only                                    |
+| `WORKFLOW_LOCAL_BASE_URL`, `PORT`           | —                             | —                        | Where the queue delivers: `WORKFLOW_LOCAL_BASE_URL`, else `http://localhost:$PORT`                        |
+| `WORKFLOW_SPEC_VERSION`                     | —                             | `10`                     | `9` or `8` to create runs at that spec version                                                            |
+| `WORKFLOW_QUEUE_NAMESPACE`                  | —                             | —                        | Read through `@workflow/world`, as the first-party Worlds do                                              |
 
 ## Capabilities
 
@@ -762,7 +768,8 @@ createWorld({
 | `redis.script_calls`                                        | counter            | `script`: the script's fixed name; `result`: `ok`, `error`                                                                          |
 | `redis.script_time`, `redis.script_reloads`                 | timing ms, counter | `script`. A `NOSCRIPT` resend is one call and one reload                                                                            |
 | `recovery.sweeps`, `recovery.recovered`                     | counter            | `status` (sweeps): `swept`, `busy`, `later`, `lost`, `stopped`                                                                      |
-| `maintenance.pages`, `maintenance.removed`                  | counter            | `task`: `cleanup`, `expire`, `backfill`, `purge`                                                                                    |
+| `maintenance.pages`, `maintenance.removed`                  | counter            | `task`: `cleanup`, `expire`, `backfill`, `purge`, `deleteData`, `deleteRuns`, `finishedBackfill`                                    |
+| `maintenance.unresolved`                                    | counter            | `task`: `deleteData`, `deleteRuns` (runs kept for a stream not provably their own)                                                  |
 | `maintenance.failures`                                      | counter            | —                                                                                                                                   |
 | `health.live`, `health.ready`                               | gauge, flag (1/0)  | —                                                                                                                                   |
 | `queue.depth`                                               | gauge, count       | `state`: `eligible`, `scheduled`, `inflight`, `expired_leases`, `parked`                                                            |
@@ -835,7 +842,9 @@ so that no single Lua script holds Redis for long:
   releases, deletes retained hooks whose retention ended, backfills
   hooks that no index covers and removes the payload copies of runs whose
   data expired (task `purge`, see
-  [data retention](#data-retention-and-pruning)). It repeats every 50 ms while work remains,
+  [data retention](#data-retention-and-pruning)). With a
+  [deletion setting](#deletion-settings) it also runs `finishedBackfill`,
+  `deleteData` and `deleteRuns`. It repeats every 50 ms while work remains,
   else every 10 seconds. Each script checks the run and the hook again
   before it deletes anything. It removes a token or a hook ID's owner only
   while they still name that hook, so a later owner is never touched.
@@ -845,7 +854,8 @@ so that no single Lua script holds Redis for long:
 - **Workers disabled everywhere.** Nothing runs maintenance on its own.
   Call `world.runMaintenance()` periodically, for example from a scheduled
   job, until it returns `status: 'idle'`. Each call is one bounded turn
-  that returns its pages (`task`, `examined`, `removed`). `'more'` means
+  that returns its pages (`task`, `examined`, `removed`, and for
+  `deleteData` and `deleteRuns` also `unresolved`). `'more'` means
   work remains, and `'stopped'` means the World is closing.
 - **Backfill.** Hooks written by earlier versions have no expiry index.
   Maintenance walks `<prefix>:hooks` in pages of 200 from a stored cursor
@@ -1145,6 +1155,135 @@ the bytes until they age out. Restoring a backup from before a deletion restores
 too. Test restores before you point readers at them. `expiredAt` and the
 cleanup's `doneAt` record logical expiry and physical cleanup separately.
 
+#### Deletion settings
+
+By default nothing is deleted on a schedule. Two settings, each off until
+you set it, make maintenance delete finished runs a set time after they
+finished:
+
+```ts
+createWorld({
+  retention: {
+    deleteDataAfterMs: 7 * 24 * 60 * 60 * 1000, // payloads after 7 days
+    deleteRunAfterMs: 30 * 24 * 60 * 60 * 1000, // everything after 30 days
+  },
+});
+```
+
+Or `WORKFLOW_REDIS_DELETE_RUN_DATA_AFTER_MS` and
+`WORKFLOW_REDIS_DELETE_RUNS_AFTER_MS`, in milliseconds; an option wins over
+its variable. Each is an integer from 60000 (one minute) to
+8640000000000000 (the largest offset a JavaScript `Date` holds). The value
+is compared with timestamps and is never used as a timer. With both set,
+`deleteRunAfterMs` must be at least `deleteDataAfterMs`. A value that is
+set but invalid (`7d`, `1e6`, below the minimum) makes `createWorld` throw
+instead of turning deletion off or making it delete sooner.
+
+**When a run is due.** Its status is `completed`, `failed` or `cancelled`
+and `completedAt + setting <= now`, where `now` is the World clock of the
+process running maintenance (its `Date.now()`). The boundary counts as due.
+A run that is not finished, or whose `completedAt` is missing or not a
+number, is never touched. Every decision is made again in the Lua script
+that deletes, from the run's stored status and `completedAt`.
+
+**`deleteDataAfterMs`** deletes the run's payloads, the same way
+`runs.deleteDataMany` does and with the same code: the stream check, then
+logical expiry (`origin: 'policy'` in the purge record), then physical
+cleanup by the `purge` task. Everything listed under "What stays" above
+stays. A run whose streams are not provably its own keeps all its data; it
+is counted as `unresolved` and looked at again every hour. Once a run's data
+is deleted, this setting never looks at it again.
+
+**`deleteRunAfterMs`** deletes everything about the run, in this order,
+each step resumable by any process:
+
+1. Its payloads, as above, then their physical cleanup. A delivery holding
+   a live lease on one of its messages is waited for.
+2. Its waits and hooks. A hook whose token is still retained keeps the
+   whole run until `tokenRetentionUntil`, because the token must keep
+   excluding other claimants. The payloads are already gone by then.
+3. Its streams that are exclusively its own. A stream name that names the
+   run but is not provably its own keeps the whole run, counted as
+   `unresolved` and looked at again every hour. Resolve it as described
+   under "Deleting on request".
+4. The run's record and its entries in the run indexes, in one script.
+   From this point the run reads as one that never existed.
+5. Its remaining keys, in pages: event log, correlation lists, steps,
+   resumes, hooks and their indexes.
+
+What a deleted run leaves is its purge record, `<prefix>:{runId}:purge`,
+cut down to `expiredAt` and `deletedAt`. It keeps the id from being used
+again. The full key-by-key list is in `src/lua/run-retention.ts`. Other
+runs' own records can still name a deleted run: a run whose hook the
+deleted run force-claimed keeps its `claimed` record and `hook_disposed`
+event, and payloads can hold run ids.
+
+After deletion:
+
+| Call                                                                                         | Answer                                                                          |
+| -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `runs.get`, `events.create` (`step_*`, `hook_*`, `wait_*`, `run_failed`, `run_cancelled`, …) | `WorkflowRunNotFoundError`; nothing written                                     |
+| `runs.list`, `hooks.list`                                                                    | The run and its hooks are not listed                                            |
+| `hooks.get`, `hooks.getByToken`                                                              | Not found                                                                       |
+| `events.create` `run_created`, resilient `run_started`                                       | 409 `START_HOOK_CANDIDATE_CANCELLED` (permanent): the id is never created again |
+| `runs.deleteDataMany`                                                                        | `not_found`                                                                     |
+| A stream write, a snapshot                                                                   | Dropped, as for a run whose data expired                                        |
+| `queue()` for the run                                                                        | Not stored; a queued message is discarded when claimed                          |
+
+A parent that awaits a child after the child was deleted gets not found.
+Set `deleteRunAfterMs` longer than any parent waits for its children's
+results.
+
+**Enabling deletes old runs at once.** The first maintenance turn with a
+setting indexes every finished run already on the prefix
+(`finishedBackfill`, in pages) and deletes the ones older than the setting
+straight away. To see what that is, use `scripts/prune.mjs` without
+`--apply` first, or start with a long setting and shorten it.
+
+**Every process that runs maintenance deletes by its own setting.** In a
+fleet, the shortest setting of any process that runs maintenance wins.
+A process without a setting deletes nothing but still indexes the runs it
+finishes once any process has turned a setting on, so mixed fleets find
+every run. Give every process the same values. A process logs one line
+when its maintenance starts deleting, naming its settings. With workers
+disabled everywhere, deletion happens only when you call
+`world.runMaintenance()`.
+
+To stop deleting, remove the settings from every process. Finishes keep
+adding an entry to `<prefix>:run-finished` while `<prefix>:retention-on`
+exists: once no process has a setting and `ZCARD <prefix>:run-deleting` is
+zero, delete `retention-on`, `run-finished`, `run-kept` and `run-deferred`.
+
+**Watching it.** With a [diagnostics sink](#health-and-diagnostics):
+`maintenance.removed` with `task` `deleteData` (runs whose payloads were
+deleted) and `deleteRuns` (runs deleted whole), `maintenance.pages`, and
+`maintenance.unresolved` (runs kept for a stream). In Redis:
+`ZRANGE <prefix>:run-finished 0 0 WITHSCORES` is the oldest finish not yet
+handled, `ZCARD <prefix>:run-deferred` counts runs waiting for a retained
+hook, a live delivery or a stream, and `ZCARD <prefix>:run-deleting` counts
+deletions past step 4.
+
+**Cost.** Measured with `BENCH_FOOTPRINT=1 BENCH_FOOTPRINT_RETENTION=on
+pnpm bench -t footprint` against the same bench with the setting off, Redis
+7.0.15 and 8.2.3, one laptop:
+
+- With no process ever having a setting, a finish runs one more `EXISTS`
+  and stores nothing.
+- On, with nothing due: each finished run has an entry in
+  `<prefix>:run-finished`, 126 to 134 bytes per run in an index of 2,000
+  runs (97 to 165 bytes in the bench scenarios). The `EXISTS` and `ZADD`
+  commands of the finish took a median of 3.2 µs per finish (7.0.15) and
+  4.6 µs (8.2.3), against 2.5 µs and 3.0 µs for the `EXISTS` calls the
+  finish makes with it off; the whole finish script varied from 50 to
+  200 µs between rounds either way. An idle process went from 17 to 19
+  Redis commands per second.
+- A run whose data `deleteDataAfterMs` deleted moves to an entry of the
+  same kind in `<prefix>:run-kept`, which stays until `deleteRunAfterMs`
+  deletes the run (for good, with `deleteDataAfterMs` alone).
+- After `deleteRunAfterMs`, a run keeps one key: 200 bytes (7.0.15) or 176
+  bytes (8.2.3), against 24 to 27 KB kept by deleting the data of a
+  15-step run.
+
 ### Run encryption
 
 Off by default. When it is configured, the World gives the Workflow SDK one
@@ -1441,13 +1580,17 @@ upstream test workflows (payloads of a few dozen bytes). Redis bytes are
   step record and in the event log, and a run's input and output in the run
   record and in the log. One run with four 256 KiB payloads stored 2.13
   times their size. Budget Redis memory at about twice the payload bytes.
-- **Nothing expires on its own.** A finished run stays whole until it is
-  started with zero retention or its data is deleted
+- **Nothing expires on its own by default.** A finished run stays whole
+  until it is started with zero retention, its data is deleted, or a
+  [deletion setting](#deletion-settings) deletes it
   ([data retention and pruning](#data-retention-and-pruning)). Deleting
-  removes payloads, not records: of a 15-step run with small payloads it
-  freed 13 KB and kept 24 to 27 KB (17 to 19 KB with the settings below).
-  Runs with large payloads free most of their bytes. Plan capacity for the
-  records of every run ever started on the prefix, and prune on a schedule.
+  data removes payloads, not records: of a 15-step run with small payloads
+  it freed 13 KB and kept 24 to 27 KB (17 to 19 KB with the settings below).
+  Runs with large payloads free most of their bytes. Without
+  `deleteRunAfterMs`, plan capacity for the records of every run ever
+  started on the prefix, and prune on a schedule. With it, a deleted run
+  keeps one key of about 200 bytes, and each finished run waiting for it
+  costs about 130 bytes of index.
 - **Queue messages and receipts** do not accumulate: a delivered message
   is deleted, and receipts expire.
 

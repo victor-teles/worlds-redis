@@ -204,7 +204,8 @@ if task == 'cleanup' then
     local runId = redis.call('ZRANGE', queue, 0, 0)[1]
     if runId == nil then break end
     if not finished(runId) then
-      -- Only a finished run is queued, and runs are never deleted.
+      -- Only a finished run is queued; one deleted whole has nothing left
+      -- (lua/run-retention.ts releases before it deletes).
       redis.call('ZREM', queue, runId)
       redis.call('DEL', K.runCleanup(runId))
       examined = examined + 1

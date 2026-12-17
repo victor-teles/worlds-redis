@@ -1,0 +1,27 @@
+{
+  "name": "better-world-redis-example-hono-orders",
+  "private": true,
+  "type": "module",
+  "version": "0.0.0",
+  "license": "Apache-2.0",
+  "scripts": {
+    "dev": "PORT=${PORT:-3000} nitro dev",
+    "build": "nitro build",
+    "start": "PORT=${PORT:-3000} node .output/server/index.mjs",
+    "redis": "docker compose up -d",
+    "inspect": "WORKFLOW_TARGET_WORLD=better-world-redis workflow inspect runs",
+    "web": "WORKFLOW_TARGET_WORLD=better-world-redis workflow web",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "better-world-redis": "^0.1.1",
+    "hono": "^4.13.17",
+    "workflow": "^5.12.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.21",
+    "nitro": "3.0.260610-beta",
+    "rolldown": "^1.5.0",
+    "typescript": "^6.0.3"
+  }
+}

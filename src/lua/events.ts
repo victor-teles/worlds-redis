@@ -447,6 +447,9 @@ local function pin_streams(owned)
 end
 
 H.run_created = function()
+  -- An id deleted whole (lua/run-retention.ts) is never created again, as
+  -- for a pruned candidate below; checked before any write.
+  if S.run_deleted(runId) then return nil, candidate_cancelled() end
   local exists = redis.call('EXISTS', RUN) == 1
   if req.startHook ~= nil then
     -- A start-hook candidate decided earlier (by a retry or its queued
@@ -467,6 +470,7 @@ end
 
 H.run_started = function(run)
   if run == nil then
+    if S.run_deleted(runId) then return nil, candidate_cancelled() end
     -- Resilient start: the run_created never landed; create the run from
     -- the queued copy, its run_created at slot 1 and this start after it.
     if not req.resilient then
@@ -555,6 +559,12 @@ local function finish_run(run)
   if not released then redis.call('ZADD', K.runCleanups(), num(now), runId) end
   -- A finished run needs no orchestration, and recovery skips it.
   redis.call('DEL', K.orchestration(runId))
+  -- Once any process enabled a deletion setting, the run is indexed by
+  -- its finish for it (lua/run-retention.ts), whatever this process's own
+  -- settings; before that, its backfill finds the run.
+  if redis.call('EXISTS', K.retentionOn()) == 1 then
+    redis.call('ZADD', K.runsFinished(), num(at), runId)
+  end
   return appended(T, B.eventData, nil, { run = true })
 end
 H.run_completed = finish_run
@@ -1031,6 +1041,10 @@ if T ~= 'run_created' then
   local unsupported
   run, unsupported = run_of(f)
   if unsupported ~= nil then return unsupported end
+  -- A run deleted whole answers as one that never existed and takes no
+  -- write, not even a deduplicated resume's replay (run_started answers
+  -- in its handler).
+  if run == nil and T ~= 'run_started' and S.run_deleted(runId) then return no_run() end
 end
 
 local handler = H[T]

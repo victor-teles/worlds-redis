@@ -12,6 +12,7 @@ import {
   PURGE_MAINTENANCE_SOURCE,
   PURGE_PAGE_LIMIT,
 } from '../lua/retention.js';
+import { RUN_RETENTION_SOURCE } from '../lua/run-retention.js';
 import { evalScript, luaScript, unwrapReply, writeOnce } from '../redis.js';
 
 const DELETE_DATA = luaScript('retention.deleteData', ...DELETE_DATA_SOURCE);
@@ -20,6 +21,7 @@ const PURGE_MAINTENANCE = luaScript(
   ...PURGE_MAINTENANCE_SOURCE
 );
 const INVENTORY = luaScript('retention.inventory', ...INVENTORY_SOURCE);
+const RUN_RETENTION = luaScript('retention.settings', ...RUN_RETENTION_SOURCE);
 
 /**
  * Script calls one request spends on one run at most. A run with more left
@@ -84,6 +86,52 @@ export async function purgeMaintenancePage(
     examined: Number(examined),
     removed: Number(removed),
     more: Number(more) === 1,
+  };
+}
+
+/**
+ * One bounded page of a deletion setting's task (`lua/run-retention.ts`):
+ * `data` and `runs` with their setting in ms, `backfill` with how long a
+ * complete pass rests. `gatePrefixes`: queue prefixes whose run gates a
+ * full deletion removes besides the run's recorded one.
+ */
+export async function runRetentionPage(
+  ctx: WorldContext,
+  page: {
+    task: 'data' | 'runs' | 'backfill';
+    afterMs: number;
+    restMs: number;
+    budget: number;
+    gatePrefixes: readonly string[];
+  }
+): Promise<{
+  examined: number;
+  removed: number;
+  more: boolean;
+  unresolved: number;
+}> {
+  const [examined, removed, more, unresolved] = unwrapReply(
+    RUN_RETENTION,
+    await evalScript(
+      ctx.redis,
+      RUN_RETENTION,
+      [],
+      [
+        ctx.keys.prefix,
+        page.task,
+        ctx.now(),
+        page.budget,
+        page.afterMs,
+        page.restMs,
+        ...page.gatePrefixes,
+      ]
+    )
+  );
+  return {
+    examined: Number(examined),
+    removed: Number(removed),
+    more: Number(more) === 1,
+    unresolved: Number(unresolved),
   };
 }
 

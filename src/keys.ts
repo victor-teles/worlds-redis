@@ -58,7 +58,10 @@ export interface Keys {
   /**
    * hash: a run's payload expiry and the progress of its physical cleanup
    * (`expiredAt`, `origin`, `phase`, `cursor`, `unresolved`, `done`, and
-   * the deletion preflight's `pre*` fields); see `lua/retention.ts`.
+   * the deletion preflight's `pre*` fields); see `lua/retention.ts`. For a
+   * run deleted whole (`lua/run-retention.ts`): `deletedAt` and that
+   * deletion's progress, then only `expiredAt` and `deletedAt`, kept as the
+   * fence that keeps the id from being created or written again.
    */
   runPurge(runId: string): string;
   /** zset (lex): queue message ids written for the run (`runId` field). */
@@ -103,6 +106,28 @@ export interface Keys {
    * before `hookExpiry()` existed (`cursor`, `next`).
    */
   hookBackfill(): string;
+  /**
+   * string: `1` once a process with a deletion setting (`retention` in
+   * `config.ts`) ran maintenance; every finish indexes its run from then on
+   * (`lua/run-retention.ts`).
+   */
+  retentionOn(): string;
+  /**
+   * zset: finished runs whose payloads no deletion setting has examined yet,
+   * scored by `completedAt` (World clock ms).
+   */
+  runsFinished(): string;
+  /** zset: finished runs whose payloads are gone and whose records stay, scored by `completedAt`. */
+  runsKept(): string;
+  /** zset: finished runs a deletion setting looks at again later, scored by when (World clock ms). */
+  runsDeferred(): string;
+  /** zset: runs whose full deletion has begun (their record is gone), scored by when it began. */
+  runsDeleting(): string;
+  /**
+   * hash: the resumable pass over the terminal status indexes that indexes
+   * runs finished by earlier versions (`index`, `cursor`, `next`).
+   */
+  finishedBackfill(): string;
 
   // Streams
   streamChunks(name: string): string;
@@ -196,6 +221,12 @@ export function createKeys(prefix: string): Keys {
     purgeBackfill: () => `${prefix}:purge-backfill`,
     runPurges: () => `${prefix}:run-purge`,
     hookBackfill: () => `${prefix}:hook-backfill`,
+    retentionOn: () => `${prefix}:retention-on`,
+    runsFinished: () => `${prefix}:run-finished`,
+    runsKept: () => `${prefix}:run-kept`,
+    runsDeferred: () => `${prefix}:run-deferred`,
+    runsDeleting: () => `${prefix}:run-deleting`,
+    finishedBackfill: () => `${prefix}:finished-backfill`,
     streamChunks: (name) => `${prefix}:stream:{${name}}:chunks`,
     streamMeta: (name) => `${prefix}:stream:{${name}}:meta`,
     rate: (key) => `${prefix}:rate:${key}`,

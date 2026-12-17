@@ -1,12 +1,15 @@
 /**
- * Payload retention: zero retention (`$retention: '0'`) and
- * `runs.deleteDataMany`.
+ * Payload retention: zero retention (`$retention: '0'`),
+ * `runs.deleteDataMany` and the deletion settings (`deleteDataAfterMs`,
+ * and the first step of `deleteRunAfterMs`, in `lua/run-retention.ts`).
  *
  * Two steps, so that bytes become unreadable no later than they become
  * unrecoverable:
  *
  * 1. Logical expiry, in the script that decides it (the terminal event of a
- *    zero-retention run in `lua/events.ts`, a deletion request below):
+ *    zero-retention run in `lua/events.ts`, a deletion request below, a
+ *    deletion setting's maintenance page; `origin` `retention`, `request`
+ *    or `policy`):
  *    `expiredAt` on the run (on the purge record for a candidate that was
  *    never created), the run's own payload fields and its snapshot deleted,
  *    and the run queued in `K.runPurges()`. From then on every reader treats
@@ -268,7 +271,51 @@ local function purge_page(runId, nowMs, budget)
 end
 `;
 
-const PURGE_PARTS = [
+/**
+ * `preflight_streams(runId, budget)`: before a run that has not expired is
+ * expired, every stream name registered under it must be absent or
+ * exclusively its own. Each such name is pinned as it is checked, so no
+ * other run id can write to it, and names are only ever added to a run's
+ * set: a preflight that spans calls restarts when the set's size changed
+ * since it began. Returns `'done'`, `'more'` (progress stored in the purge
+ * record) or `'ambiguous'` and the first name that is not provably the
+ * run's; then the names examined. The caller expires the run in the same
+ * script as a `'done'`. Shared by `runs.deleteDataMany` and the deletion
+ * settings (`lua/run-retention.ts`). Needs `stream_ownership`.
+ */
+export const LUA_PREFLIGHT_STREAMS = `
+local function preflight_streams(runId, budget)
+  local P = K.runPurge(runId)
+  local registered = K.runStreams(runId)
+  local size = redis.call('SCARD', registered)
+  local pre = redis.call('HMGET', P, 'preCursor', 'preSize')
+  local cursor = pre[1] or '0'
+  if pre[2] and tonumber(pre[2]) ~= size then cursor = '0' end
+  local examined = 0
+  repeat
+    local reply = redis.call('SSCAN', registered, cursor, 'COUNT', math.max(1, budget - examined))
+    for _, name in ipairs(reply[2]) do
+      local o = stream_ownership(name)
+      if o.state == 'exclusive' and o.owner == runId then
+        if not o.pinned then redis.call('HSET', o.meta, 'pinned', '1') end
+      elseif o.state ~= 'absent' then
+        redis.call('HDEL', P, 'preCursor', 'preSize')
+        return 'ambiguous', name, examined + #reply[2]
+      end
+    end
+    examined = examined + math.max(1, #reply[2])
+    cursor = reply[1]
+  until cursor == '0' or examined >= budget
+  if cursor ~= '0' then
+    redis.call('HSET', P, 'preCursor', cursor, 'preSize', size)
+    return 'more', nil, examined
+  end
+  redis.call('HDEL', P, 'preCursor', 'preSize')
+  return 'done', nil, examined
+end
+`;
+
+export const PURGE_PARTS = [
   LUA_STORAGE,
   QUEUE_COMMON,
   STREAM_OWNERSHIP_LUA,
@@ -359,6 +406,8 @@ end
 
 local r = redis.call('HMGET', K.run(runId), 'status', 'expiredAt')
 if not r[1] then
+  -- Deleted whole (lua/run-retention.ts): its purge record is a fence.
+  if S.run_deleted(runId) then return { 'ok', 'not_found' } end
   if redis.call('HEXISTS', P, 'expiredAt') == 1 then
     return cleanup(function() return 'not_created' end)
   end
@@ -384,31 +433,9 @@ end
 if r[2] then return cleanup(finished) end
 
 -- Preflight, then expiry, then cleanup.
-local registered = K.runStreams(runId)
-local size = redis.call('SCARD', registered)
-local pre = redis.call('HMGET', P, 'preCursor', 'preSize')
-local cursor = pre[1] or '0'
-if pre[2] and tonumber(pre[2]) ~= size then cursor = '0' end
-local examined = 0
-repeat
-  local reply = redis.call('SSCAN', registered, cursor, 'COUNT', math.max(1, budget - examined))
-  for _, name in ipairs(reply[2]) do
-    local o = stream_ownership(name)
-    if o.state == 'exclusive' and o.owner == runId then
-      if not o.pinned then redis.call('HSET', o.meta, 'pinned', '1') end
-    elseif o.state ~= 'absent' then
-      redis.call('HDEL', P, 'preCursor', 'preSize')
-      return { 'ok', 'ambiguous', name }
-    end
-  end
-  examined = examined + math.max(1, #reply[2])
-  cursor = reply[1]
-until cursor == '0' or examined >= budget
-if cursor ~= '0' then
-  redis.call('HSET', P, 'preCursor', cursor, 'preSize', size)
-  return { 'ok', 'more' }
-end
-redis.call('HDEL', P, 'preCursor', 'preSize')
+local state, name = preflight_streams(runId, budget)
+if state == 'ambiguous' then return { 'ok', 'ambiguous', name } end
+if state == 'more' then return { 'ok', 'more' } end
 expire_run(runId, now, 'request')
 return cleanup(finished)
 `;
@@ -416,6 +443,7 @@ return cleanup(finished)
 export const DELETE_DATA_SOURCE = [
   LUA_KEYS,
   ...PURGE_PARTS,
+  LUA_PREFLIGHT_STREAMS,
   DELETE_DATA_BODY,
 ] as const;
 

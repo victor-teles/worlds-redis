@@ -93,6 +93,13 @@ local S = {}
 ${LUA_RUN_EXPIRED}
 S.run_expired = run_expired
 
+-- Whether the run was deleted whole (\`deleteRunAfterMs\`,
+-- lua/run-retention.ts): its purge record outlives it as the fence that
+-- keeps its id from being created or written again. Monotonic.
+function S.run_deleted(runId)
+  return redis.call('HEXISTS', K.runPurge(runId), 'deletedAt') == 1
+end
+
 -- TERMINAL_WORKFLOW_RUN_STATUSES, baked in.
 S.TERMINAL_RUN = ${luaSet(TERMINAL_WORKFLOW_RUN_STATUSES)}
 

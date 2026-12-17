@@ -45,6 +45,12 @@ function K.runCleanups() return K.p .. ':run-cleanup' end
 function K.purgeBackfill() return K.p .. ':purge-backfill' end
 function K.runPurges() return K.p .. ':run-purge' end
 function K.hookBackfill() return K.p .. ':hook-backfill' end
+function K.retentionOn() return K.p .. ':retention-on' end
+function K.runsFinished() return K.p .. ':run-finished' end
+function K.runsKept() return K.p .. ':run-kept' end
+function K.runsDeferred() return K.p .. ':run-deferred' end
+function K.runsDeleting() return K.p .. ':run-deleting' end
+function K.finishedBackfill() return K.p .. ':finished-backfill' end
 function K.streamChunks(name) return K.p .. ':stream:{' .. name .. '}:chunks' end
 function K.streamMeta(name) return K.p .. ':stream:{' .. name .. '}:meta' end
 function K.rate(key) return K.p .. ':rate:' .. key end
