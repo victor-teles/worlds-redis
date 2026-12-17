@@ -1,5 +1,5 @@
 <p align="center">
-  <img src=".github/assets/banner.webp" alt="better-world-redis — Redis for the Workflow SDK. Install with pnpm add better-world-redis." width="100%">
+  <img src=".github/assets/banner.webp" alt="better-world-redis, a Redis backend for the Workflow SDK. Install with pnpm add better-world-redis. The order workflow runs from reservation to shipping." width="100%">
 </p>
 
 <p align="center">
