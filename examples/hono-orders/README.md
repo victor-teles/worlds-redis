@@ -121,7 +121,7 @@ is not set.
 
 For every option (key prefix, concurrency, deployments, encryption,
 diagnostics), see the
-[package README](../../README.md#configuration).
+[configuration reference](../../docs/reference.md#configuration).
 
 ## Production build
 
@@ -133,7 +133,7 @@ pnpm start   # node .output/server/index.mjs on $PORT (default 3000)
 `.output/` contains the server and the World. Copy it to the target host and
 give it `WORKFLOW_REDIS_URL`. For a production Redis (persistence, failover,
 no Redis Cluster), read
-[Operational requirements](../../README.md#operational-requirements).
+[Operational requirements](../../docs/operations.md#operational-requirements).
 
 ## Notes
 

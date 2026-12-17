@@ -81,7 +81,7 @@ The application must assume that every step whose effect left the process
 
 ## Signals before and during an incident
 
-[`world.health()`](../README.md#health-and-diagnostics) and the
+[`world.health()`](operations.md#health-and-diagnostics) and the
 diagnostics gauges show the Redis conditions that lead to this runbook.
 They read `INFO` only; they never change a setting. Each check is
 independent, and any field can be unknown.
@@ -174,7 +174,7 @@ Keep a written timeline, with times in UTC, from step 1 onward.
    after `visibilityTimeoutMs` and are redelivered. Delayed messages keep
    their due times. Each consuming process resubscribes to pub/sub by
    itself. The first `start()` runs the
-   [recovery sweep](../README.md#recovery-of-lost-wakes), which wakes
+   [recovery sweep](operations.md#recovery-of-lost-wakes), which wakes
    active runs that have work but no queued wake.
 7. **Test with one worker.** After step 5 clears replay, start one
    consuming process for the expected
