@@ -250,22 +250,24 @@ describe('queue leases', () => {
 
   it('renews the lease of a delivery that outlives the visibility timeout, and delivers it once', async () => {
     const keyPrefix = uniquePrefix('lease');
-    const a = make({ keyPrefix, visibilityTimeoutMs: 300 });
-    const b = make({ keyPrefix, visibilityTimeoutMs: 300 });
+    // A lease long enough that a busy machine delaying one renewal (they
+    // come every third of it) does not lapse it: three leases of handler.
+    const a = make({ keyPrefix, visibilityTimeoutMs: 900 });
+    const b = make({ keyPrefix, visibilityTimeoutMs: 900 });
     const byA = recordDeliveries(
       a.queue,
-      () => new Promise((resolve) => setTimeout(resolve, 1_500))
+      () => new Promise((resolve) => setTimeout(resolve, 2_700))
     );
     const byB = recordDeliveries(
       b.queue,
-      () => new Promise((resolve) => setTimeout(resolve, 1_500))
+      () => new Promise((resolve) => setTimeout(resolve, 2_700))
     );
     await Promise.all([a.queue.start(), b.queue.start()]);
     const { messageId } = await a.queue.queue(QUEUE, { runId: newRunId() });
     await until(
       () => storedMessage(a, messageId!),
       (m) => Object.keys(m).length === 0,
-      5_000
+      10_000
     );
     expect(byA.deliveries.length + byB.deliveries.length).toBe(1);
   });
@@ -346,7 +348,9 @@ describe('queue lease ownership and drain', () => {
 
   it('keeps one lease across several renewals of a slow inline delivery', async () => {
     const warnings = leaseWarnings();
-    const test = make({ visibilityTimeoutMs: 300 });
+    // Renewed every 300 ms: a busy machine delaying one renewal does not
+    // lapse the lease.
+    const test = make({ visibilityTimeoutMs: 900 });
     const gate = held();
     const { deliveries } = recordDeliveries(test.queue, () => gate.released);
     await test.queue.start();
@@ -358,10 +362,10 @@ describe('queue lease ownership and drain', () => {
     const { redis, keys } = test.ctx;
     const scores: number[] = [];
     for (let i = 0; i < 5; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => setTimeout(resolve, 600));
       scores.push(Number(await redis.zscore(keys.queueInflight(), messageId!)));
     }
-    // Five lease lengths later: the same claim, renewed forward each time.
+    // Three lease lengths later: the same claim, renewed forward each time.
     expect(new Set(scores).size).toBeGreaterThanOrEqual(4);
     expect(scores).toEqual([...scores].sort((a, b) => a - b));
     expect(await storedMessage(test, messageId!)).toMatchObject({

@@ -58,7 +58,13 @@ const encoder = new TextEncoder();
 let offset = 0;
 const realNow = Date.now.bind(Date);
 vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset);
-const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+const stdout = vi.spyOn(console, 'info').mockImplementation(() => {});
+/** The lines that announce a deletion setting (stderr). */
+const announced = () =>
+  warn.mock.calls
+    .map((call) => String(call[0]))
+    .filter((line) => line.includes('maintenance deletes'));
 
 const redis = createTestRedis();
 const worlds: RedisWorld[] = [];
@@ -66,7 +72,7 @@ const maintainers: { close(): Promise<void> }[] = [];
 
 afterEach(async () => {
   offset = 0;
-  info.mockClear();
+  warn.mockClear();
   await Promise.all(maintainers.splice(0).map((m) => m.close()));
   await Promise.all(worlds.splice(0).map((w) => w.close()));
 });
@@ -377,7 +383,7 @@ describe('settings unset', () => {
       if (!key.includes(':receipt:'))
         expect(await redis.pttl(key), key).toBe(-1);
     }
-    expect(info).not.toHaveBeenCalled();
+    expect(announced()).toEqual([]);
   });
 
   it('a finish indexes nothing until some process turns a setting on', async () => {
@@ -1083,8 +1089,9 @@ describe('a fleet', () => {
     expect(removedBy(await drain(long), 'deleteRuns')).toBe(0);
     expect((await t.world.runs.get(runId)).status).toBe('completed');
     expect(removedBy(await drain(short), 'deleteRuns')).toBe(1);
-    const lines = info.mock.calls.map((c) => String(c[0]));
-    expect(lines).toEqual([
+    // Never on stdout: a CLI that loads the World prints its answer there.
+    expect(stdout).not.toHaveBeenCalled();
+    expect(announced()).toEqual([
       '[better-world-redis] maintenance deletes finished runs whole 30d after they finished (deleteRunAfterMs); any maintaining process with a shorter setting deletes sooner',
       '[better-world-redis] maintenance deletes finished runs whole 2h after they finished (deleteRunAfterMs); any maintaining process with a shorter setting deletes sooner',
     ]);

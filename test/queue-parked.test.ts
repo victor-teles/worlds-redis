@@ -867,7 +867,11 @@ it('keeps a pause that a late answer of an earlier delivery reaches, and ends it
   ).toEqual(['requeued', '']);
   expect(await redis.hgetall(hk)).toEqual(pause);
 
-  // The pause ends: b probes, and its answer ends the hold.
+  // The pause ends: b probes, and its answer ends the hold. Only a
+  // delivery claimed in a later millisecond than the pause began proves
+  // anything about the target since, so the probe is not claimed in the
+  // pause's own millisecond.
+  await new Promise((resolve) => setTimeout(resolve, 5));
   await redis.hset(hk, 'until', (await redisNow(test)) - 1);
   await redis.zadd(keys.queueDue(), 0, b);
   await redis.zadd(keys.queueDueByPrefix(PREFIX), 0, b);
