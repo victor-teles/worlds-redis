@@ -56,11 +56,14 @@ import { uniquePrefix } from '../test/helpers.js';
  * worker busy. `BENCH_QUEUE_BATCH=0` hides the World's `queueBatch` from
  * the SDK, in both tests, to compare against concurrent `queue` calls.
  *
- * This World implements `events.createBatch` but not `queueBatch`, which
- * was measured end to end with `BENCH_FANOUT_SERVER=1` and withheld (see
- * the README's performance notes). `BENCH_FANOUT_SERVER=1` with
- * `BENCH_AB_METHOD=createBatch` compares servers without and with the
- * World's `events.createBatch`.
+ * This World implements `events.createBatch` but neither `queueBatch` nor
+ * `events.subscribe`: both were measured end to end with
+ * `BENCH_FANOUT_SERVER=1` and withheld (see the README's performance
+ * notes). `BENCH_FANOUT_SERVER=1` with `BENCH_AB_METHOD=createBatch`
+ * compares servers without and with the World's `events.createBatch`;
+ * `BENCH_AB_METHOD=queueBatch` and `BENCH_AB_METHOD=subscribe` repeat the
+ * withheld comparisons on a build that offers the method (both sides of a
+ * `subscribe` A/B keep `events.createBatch`).
  */
 
 const RUNS = Number(process.env.BENCH_RUNS ?? 200);
@@ -717,7 +720,9 @@ test.runIf(FANOUT && WORLDS.includes('redis'))(
 
 /**
  * `BENCH_FANOUT_SERVER=1`: an end-to-end A/B of one optional World method,
- * `BENCH_AB_METHOD` (`queueBatch`, the default, or `createBatch`).
+ * `BENCH_AB_METHOD` (`queueBatch`, the default, `createBatch` or
+ * `subscribe`, the live feed `events.subscribe`; both sides of a
+ * `subscribe` A/B keep `events.createBatch`).
  * `bench/fanout/workflows/fanout.ts` is built with the SDK's `wf build` into
  * `.bench/fanout-server/`, next to a copy of `@workflow/world-testing`'s
  * server, so each workload runs through the real runtime at its defaults.
@@ -740,7 +745,9 @@ test.runIf(FANOUT && WORLDS.includes('redis'))(
  *   (`serial_ms`, whole ms). Every server also loads a wrapper of the World
  *   that times each run in its own process, from its `run_created` write to
  *   its terminal write, with `performance.now()` (`serial_server_ms`), and
- *   counts the run's `events.create` and `events.createBatch` calls.
+ *   counts the run's `events.create` and `events.createBatch` calls, the
+ *   `events.subscribe` subscriptions opened on it and how many of them
+ *   ended through `onError`.
  *
  * The run stops before measuring if A offers the method or B does not, so
  * it never compares a build to itself. Every sample is appended to
@@ -762,8 +769,9 @@ const AB_SERIAL = Number(process.env.BENCH_AB_SERIAL ?? 400);
 const AB_BLOCKS = Number(process.env.BENCH_AB_BLOCKS ?? 20);
 const AB_BLOCK_RUNS = Number(process.env.BENCH_AB_BLOCK_RUNS ?? 200);
 
-if (AB && AB_METHOD !== 'queueBatch' && AB_METHOD !== 'createBatch') {
-  throw new Error('BENCH_AB_METHOD must be queueBatch or createBatch');
+const AB_METHODS = ['queueBatch', 'createBatch', 'subscribe'];
+if (AB && !AB_METHODS.includes(AB_METHOD)) {
+  throw new Error(`BENCH_AB_METHOD must be one of ${AB_METHODS.join(', ')}`);
 }
 
 const AB_FILE = 'workflows/fanout.ts';
@@ -894,7 +902,7 @@ if (OUT) {
 const runs = new Map();
 const of = (runId) => {
   let r = runs.get(runId);
-  if (!r) runs.set(runId, (r = { creates: 0, batches: 0, batchEvents: 0, sizes: [] }));
+  if (!r) runs.set(runId, (r = { creates: 0, batches: 0, batchEvents: 0, sizes: [], subscriptions: 0, feedErrors: 0 }));
   return r;
 };
 const TERMINAL = new Set(['run_completed', 'run_failed', 'run_cancelled']);
@@ -929,6 +937,22 @@ export function createWorld(options) {
       return batch.call(world.events, runId, items, params);
     };
   }
+  const subscribe = STRIP === 'subscribe' ? undefined : world.events.subscribe;
+  delete events.subscribe;
+  if (subscribe) {
+    // Counted only on a run this process started and has not finished.
+    events.subscribe = (runId, afterSlot, onEvent, options) => {
+      const r = runs.get(runId);
+      if (r) r.subscriptions++;
+      return subscribe.call(world.events, runId, afterSlot, onEvent, {
+        ...options,
+        onError: (error) => {
+          if (r) r.feedErrors++;
+          options?.onError?.(error);
+        },
+      });
+    };
+  }
   const out = { ...world, events };
   if (STRIP === 'queueBatch') delete out.queueBatch;
   return out;
@@ -948,7 +972,7 @@ async function offers(file: string, method: string): Promise<boolean> {
   const has =
     method === 'queueBatch'
       ? typeof world.queueBatch === 'function'
-      : typeof world.events.createBatch === 'function';
+      : typeof world.events[method] === 'function';
   await world.close();
   return has;
 }
@@ -998,12 +1022,17 @@ async function spawnServer(
 }
 
 /** Per finished run, what the server's wrapper recorded, by run id. */
-async function serverStats(
-  file: string
-): Promise<
+async function serverStats(file: string): Promise<
   Map<
     string,
-    { ms: number; creates: number; batches: number; batchEvents: number }
+    {
+      ms: number;
+      creates: number;
+      batches: number;
+      batchEvents: number;
+      subscriptions?: number;
+      feedErrors?: number;
+    }
   >
 > {
   const rows = new Map();
@@ -1160,6 +1189,8 @@ test.runIf(AB)('A/B: redis world', { timeout: 8 * 60 * 60_000 }, async () => {
                   creates: row.creates,
                   batches: row.batches,
                   batchEvents: row.batchEvents,
+                  subscriptions: row.subscriptions,
+                  feedErrors: row.feedErrors,
                 }),
                 ...(!row && { failed: true }),
               });
