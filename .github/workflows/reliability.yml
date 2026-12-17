@@ -1,0 +1,162 @@
+name: Reliability
+
+# Slow failure modes, kept apart from pull request feedback: the long soak
+# (scripts/redis-soak.mjs) and the Redis restart, restore, promotion and
+# teardown drills (scripts/redis-recovery.mjs), each on owned redis-server
+# processes started from the pinned image's binary. Pass criteria live in
+# the scripts; each writes a sanitized report that is kept as an artifact.
+#
+# Nightly runs everything on both Redis lines. A manual run can narrow it.
+# A result from this workflow covers the commit it ran on only: rerun it
+# on the release candidate before raising traffic (docs/redis-recovery.md).
+
+on:
+  schedule:
+    - cron: "43 4 * * *"
+  workflow_dispatch:
+    inputs:
+      soak:
+        description: "Soak profile"
+        type: choice
+        options: [long, smoke, none]
+        default: long
+      drills:
+        description: "Comma-separated drills (restart,restore,promotion,teardown), all, or none"
+        type: string
+        default: all
+      redis:
+        description: "Redis line"
+        type: choice
+        options: [both, "7.0.15", "8.2.3"]
+        default: both
+      seed:
+        description: "Soak seed (empty: the profile's)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reliability-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  drills:
+    name: Recovery drills (Redis ${{ matrix.redis }})
+    if: (inputs.drills || 'all') != 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        redis: ${{ fromJSON(inputs.redis == '7.0.15' && '["7.0.15"]' || inputs.redis == '8.2.3' && '["8.2.3"]' || '["7.0.15","8.2.3"]') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm and Node.js
+        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        with:
+          install: true
+          require-lockfile: true
+          runtime: node@24
+          cache: true
+
+      - name: redis-server ${{ matrix.redis }}
+        env:
+          REDIS: ${{ matrix.redis }}
+        run: |
+          dir="$RUNNER_TEMP/redis-$REDIS"
+          mkdir -p "$dir"
+          id="$(docker create "redis:$REDIS")"
+          docker cp "$id:/usr/local/bin/redis-server" "$dir/redis-server"
+          docker rm "$id"
+          version="$("$dir/redis-server" --version | sed -n 's/.* v=\([0-9.]*\) .*/\1/p')"
+          if [ "$version" != "$REDIS" ]; then
+            echo "::error::redis-server $version is not the configured $REDIS"
+            exit 1
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: pnpm build
+
+      - name: Drills
+        env:
+          SCENARIOS: ${{ inputs.drills || 'all' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/drills"
+          set -o pipefail
+          node scripts/redis-recovery.mjs --scenario "$SCENARIOS" | tee "$RUNNER_TEMP/drills/report.jsonl"
+
+      - name: Upload the drill report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: drills-${{ matrix.redis }}
+          path: ${{ runner.temp }}/drills/
+          retention-days: 30
+          if-no-files-found: ignore
+
+  soak:
+    name: Soak ${{ inputs.soak || 'long' }} (Redis ${{ matrix.redis }})
+    if: (inputs.soak || 'long') != 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        redis: ${{ fromJSON(inputs.redis == '7.0.15' && '["7.0.15"]' || inputs.redis == '8.2.3' && '["8.2.3"]' || '["7.0.15","8.2.3"]') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm and Node.js
+        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        with:
+          install: true
+          require-lockfile: true
+          runtime: node@24
+          cache: true
+
+      - name: redis-server ${{ matrix.redis }}
+        env:
+          REDIS: ${{ matrix.redis }}
+        run: |
+          dir="$RUNNER_TEMP/redis-$REDIS"
+          mkdir -p "$dir"
+          id="$(docker create "redis:$REDIS")"
+          docker cp "$id:/usr/local/bin/redis-server" "$dir/redis-server"
+          docker rm "$id"
+          version="$("$dir/redis-server" --version | sed -n 's/.* v=\([0-9.]*\) .*/\1/p')"
+          if [ "$version" != "$REDIS" ]; then
+            echo "::error::redis-server $version is not the configured $REDIS"
+            exit 1
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: pnpm build
+
+      - name: Soak
+        env:
+          PROFILE: ${{ inputs.soak || 'long' }}
+          SEED: ${{ inputs.seed }}
+        run: |
+          args=(--profile "$PROFILE" --out "$RUNNER_TEMP/soak")
+          if [ -n "$SEED" ]; then args+=(--seed "$SEED"); fi
+          node scripts/redis-soak.mjs "${args[@]}"
+
+      - name: Upload the soak report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soak-${{ inputs.soak || 'long' }}-${{ matrix.redis }}
+          path: ${{ runner.temp }}/soak/
+          retention-days: 30
+          if-no-files-found: ignore

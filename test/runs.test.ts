@@ -87,6 +87,9 @@ describe('runs.list', () => {
     for (let i = 0; i < 4; i++) {
       alpha.push(await createRun(listWorld, { workflowName: 'alpha' }));
     }
+    // Lists order by run id: two ids minted in one millisecond need not
+    // sort in creation order.
+    alpha.sort();
     const beta = await createRun(listWorld, {
       workflowName: 'beta',
       started: false,

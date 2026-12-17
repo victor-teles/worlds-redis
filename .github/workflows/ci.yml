@@ -15,15 +15,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    name: Lint, typecheck, build, test
+  redis:
+    name: Lint, typecheck, build, test (Redis ${{ matrix.redis }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      # Keep both legs running and visible when one fails.
+      fail-fast: false
+      matrix:
+        # The oldest Redis this World supports, and a current 8.x line.
+        # Exact patches: bump them deliberately.
+        redis: ["7.0.15", "8.2.3"]
 
     services:
       redis:
-        # The oldest Redis this World supports.
-        image: redis:7-alpine
+        image: redis:${{ matrix.redis }}-alpine
         ports:
           - 6379:6379
         options: >-
@@ -36,6 +42,8 @@ jobs:
       # test/global-setup.ts uses this instead of starting a container. Each
       # test file isolates itself with a key prefix of its own.
       WORKFLOW_REDIS_URL: redis://localhost:6379
+      # test/global-setup.ts fails the run on any other server version.
+      WORKFLOW_REDIS_EXPECT_VERSION: ${{ matrix.redis }}
 
     steps:
       - name: Checkout
@@ -49,6 +57,18 @@ jobs:
           runtime: node@24
           cache: true
 
+      - name: Redis server version
+        env:
+          SERVICE: ${{ job.services.redis.id }}
+          EXPECTED: ${{ matrix.redis }}
+        run: |
+          version="$(docker exec "$SERVICE" redis-cli INFO server | tr -d '\r' | sed -n 's/^redis_version://p')"
+          echo "Redis $version"
+          if [ "$version" != "$EXPECTED" ]; then
+            echo "::error::Redis $version is not the configured $EXPECTED"
+            exit 1
+          fi
+
       - name: Lint
         run: pnpm lint
 
@@ -59,4 +79,91 @@ jobs:
         run: pnpm build
 
       - name: Test
-        run: pnpm test
+        run: pnpm test --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/vitest.json"
+
+      # The fault suite must have run, nonempty and without skips: lost
+      # replies, real worker process death, and cold start and two-build
+      # recovery without new traffic.
+      - name: Require the fault suite
+        run: >-
+          node scripts/release-gate.mjs suite
+          --report "$RUNNER_TEMP/vitest.json"
+          --require test/lost-reply.test.ts,test/worker-crash.test.ts,test/deployment-recovery.test.ts
+
+  # A bounded soak on the built package: reconnects, worker churn, two
+  # builds and memory pressure on an owned redis-server. It refuses any
+  # inherited Redis, so it starts its own from the pinned image's binary.
+  soak:
+    name: Soak smoke (Redis ${{ matrix.redis }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        redis: ["7.0.15", "8.2.3"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm and Node.js
+        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
+        with:
+          install: true
+          require-lockfile: true
+          runtime: node@24
+          cache: true
+
+      - name: redis-server ${{ matrix.redis }}
+        env:
+          REDIS: ${{ matrix.redis }}
+        run: |
+          dir="$RUNNER_TEMP/redis-$REDIS"
+          mkdir -p "$dir"
+          id="$(docker create "redis:$REDIS")"
+          docker cp "$id:/usr/local/bin/redis-server" "$dir/redis-server"
+          docker rm "$id"
+          version="$("$dir/redis-server" --version | sed -n 's/.* v=\([0-9.]*\) .*/\1/p')"
+          if [ "$version" != "$REDIS" ]; then
+            echo "::error::redis-server $version is not the configured $REDIS"
+            exit 1
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: pnpm build
+
+      - name: Soak
+        run: node scripts/redis-soak.mjs --profile smoke --out "$RUNNER_TEMP/soak"
+
+      - name: Upload the soak report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soak-smoke-${{ matrix.redis }}
+          path: ${{ runner.temp }}/soak/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # The stable check name branch protection and the release workflow rely
+  # on: it passes only when every Redis leg and every soak leg passed, and
+  # fails when one failed, was cancelled or was skipped.
+  check:
+    name: Lint, typecheck, build, test
+    needs: [redis, soak]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every Redis and soak leg
+        env:
+          REDIS_LEGS: ${{ needs.redis.result }}
+          SOAK_LEGS: ${{ needs.soak.result }}
+        run: |
+          echo "Redis legs: $REDIS_LEGS, soak legs: $SOAK_LEGS"
+          if [ "$REDIS_LEGS" != "success" ] || [ "$SOAK_LEGS" != "success" ]; then
+            echo "::error::A required leg did not succeed (Redis $REDIS_LEGS, soak $SOAK_LEGS)"
+            exit 1
+          fi

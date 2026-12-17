@@ -1,5 +1,6 @@
 import type { Redis } from 'ioredis';
 import type { RedisWorldConfig } from './config.js';
+import type { Diagnostics } from './diagnostics.js';
 import type { Keys } from './keys.js';
 import type { Signals } from './redis.js';
 
@@ -16,4 +17,6 @@ export interface WorldContext {
    * Queue scripts use Redis `TIME` instead.
    */
   now(): number;
+  /** Where signals go; absent without a diagnostics sink. */
+  readonly diagnostics?: Diagnostics;
 }

@@ -1,4 +1,5 @@
 import {
+  QUEUE_MIN_STEP_KEY_DEDUPE_WINDOW_MS,
   QUEUE_MIN_STEP_REDELIVERY_SPAN_MS,
   type QueuePrefix,
 } from '@workflow/world';
@@ -8,7 +9,13 @@ import {
   createQueueHandler,
   parseHandlerAnswer,
 } from '../src/queue/handler.js';
-import { MAX_DELIVERY_ATTEMPTS, retryDelayMs } from '../src/queue/worker.js';
+import {
+  MAX_DELIVERY_ATTEMPTS,
+  MAX_PRECONNECT_FAILURES,
+  MAX_QUEUE_AUTH_REFUSALS,
+  MAX_UNCOUNTED_KEY_ROTATIONS,
+  retryDelayMs,
+} from '../src/queue/worker.js';
 import { PREFIX, QUEUE } from './queue-helpers.js';
 
 function request(body: unknown, headers: Record<string, string> = {}): Request {
@@ -143,22 +150,134 @@ describe('createQueueHandler', () => {
 });
 
 describe('parseHandlerAnswer', () => {
-  it('reads the handler protocol', () => {
-    expect(parseHandlerAnswer('{"ok":true}')).toEqual({ kind: 'ack' });
-    expect(parseHandlerAnswer('{"result":1,"timeoutSeconds":1}')).toEqual({
+  const message = () => false;
+  const invocation = () => true;
+
+  it('reads the protocol a message that is not an invocation gets', () => {
+    expect(parseHandlerAnswer('{"ok":true}', message)).toEqual({
       kind: 'ack',
     });
-    expect(parseHandlerAnswer('{"timeoutSeconds":0}')).toEqual({
+    expect(parseHandlerAnswer('{"timeoutSeconds":0}', message)).toEqual({
       kind: 'timeout',
       seconds: 0,
     });
-    expect(parseHandlerAnswer('{"timeoutSeconds":2.5}')).toEqual({
+    expect(parseHandlerAnswer('{"timeoutSeconds":2.5}', message)).toEqual({
       kind: 'timeout',
       seconds: 2.5,
     });
-    expect(parseHandlerAnswer('{"timeoutSeconds":null}')).toEqual({
+    expect(parseHandlerAnswer('{"timeoutSeconds":null}', message)).toEqual({
       kind: 'non-finite',
     });
-    expect(parseHandlerAnswer('not json')).toEqual({ kind: 'ack' });
+  });
+
+  it('refuses HTML, empty, truncated, contradictory and malformed successes', () => {
+    const invalid = (text: string, reason: string) =>
+      expect(parseHandlerAnswer(text, message), text).toEqual({
+        kind: 'invalid',
+        reason,
+      });
+    invalid('<!DOCTYPE html><html><body>Next.js</body></html>', 'not_json');
+    invalid('', 'empty');
+    invalid('  \n', 'empty');
+    invalid('{"ok":tr', 'not_json');
+    invalid('not json', 'not_json');
+    invalid('null', 'not_object');
+    invalid('[{"ok":true}]', 'not_object');
+    invalid('"ok"', 'not_object');
+    invalid('{}', 'unrecognized');
+    invalid('{"ok":false}', 'unrecognized');
+    invalid('{"ok":"true"}', 'unrecognized');
+    invalid('{"timeoutSeconds":"5"}', 'unrecognized');
+    invalid('{"timeoutSeconds":1e308}', 'unrecognized');
+    invalid('{"ok":true,"error":"Unauthorized"}', 'contradictory');
+    invalid('{"error":"Unauthorized"}', 'unrecognized');
+    // A result envelope is invocation data, never an acknowledgement.
+    invalid('{"result":1}', 'unrecognized');
+    invalid('{"ok":true,"timeoutSeconds":5}', 'contradictory');
+    invalid('{"result":1,"timeoutSeconds":1}', 'contradictory');
+  });
+
+  it('accepts only a result envelope for an invocation', () => {
+    expect(parseHandlerAnswer('{"result":{"a":1}}', invocation)).toEqual({
+      kind: 'ack',
+    });
+    // `Response.json({ result: undefined })` writes `{}`.
+    expect(parseHandlerAnswer('{}', invocation)).toEqual({ kind: 'ack' });
+    expect(parseHandlerAnswer('{"ok":true}', invocation)).toMatchObject({
+      kind: 'invalid',
+    });
+    expect(
+      parseHandlerAnswer('{"timeoutSeconds":5}', invocation)
+    ).toMatchObject({ kind: 'invalid' });
+    expect(parseHandlerAnswer('<html>', invocation)).toMatchObject({
+      kind: 'invalid',
+    });
+  });
+
+  it('acknowledges unrecognized answers only for a lenient target', () => {
+    expect(parseHandlerAnswer('accepted', message, 'lenient')).toEqual({
+      kind: 'ack',
+    });
+    expect(parseHandlerAnswer('', message, 'lenient')).toEqual({
+      kind: 'ack',
+    });
+    // Queue control keeps its meaning.
+    expect(
+      parseHandlerAnswer('{"timeoutSeconds":3}', message, 'lenient')
+    ).toEqual({ kind: 'timeout', seconds: 3 });
+    expect(parseHandlerAnswer('accepted', message, 'strict')).toMatchObject({
+      kind: 'invalid',
+    });
+  });
+
+  it('reads every answer createQueueHandler writes as valid', async () => {
+    const cases: [unknown, unknown][] = [
+      [undefined, { runId: 'r' }],
+      [null, { runId: 'r' }],
+      [{ timeoutSeconds: 0 }, { runId: 'r' }],
+      [{ timeoutSeconds: 7 }, { runId: 'r' }],
+      [{ timeoutSeconds: Number.POSITIVE_INFINITY }, { runId: 'r' }],
+      [{ timeoutSeconds: '5' }, { runId: 'r' }],
+      [undefined, { runId: 'r', invoke: true }],
+      [{ timeoutSeconds: 5 }, { runId: 'r', invoke: true }],
+      [{ nested: [1, 'two'] }, { runId: 'r', invoke: true }],
+    ];
+    for (const [result, body] of cases) {
+      const response = await createQueueHandler(
+        PREFIX,
+        async () => result
+      )(request(body));
+      const answer = parseHandlerAnswer(
+        await response.text(),
+        () => (body as { invoke?: boolean }).invoke === true
+      );
+      expect(answer.kind, JSON.stringify([result, body])).not.toBe('invalid');
+    }
+  });
+});
+
+describe('delivery budgets', () => {
+  it('keeps the attempt, refusal and pre-connect bounds', () => {
+    expect(MAX_DELIVERY_ATTEMPTS).toBe(256);
+    expect(MAX_QUEUE_AUTH_REFUSALS).toBe(5);
+    expect(MAX_UNCOUNTED_KEY_ROTATIONS).toBe(16);
+    expect(MAX_PRECONNECT_FAILURES).toBeGreaterThan(MAX_QUEUE_AUTH_REFUSALS);
+  });
+
+  it('spaces the pre-connect budget with the same backoff', () => {
+    let span = 0;
+    for (let failures = 1; failures < MAX_PRECONNECT_FAILURES; failures++) {
+      span += retryDelayMs(failures);
+    }
+    // Finite, so a target that never comes back parks its messages; a
+    // spec 9 message still waits out QUEUE_MIN_STEP_REDELIVERY_SPAN_MS
+    // (enforced when parking, see test/queue-parked.test.ts).
+    expect(span).toBeGreaterThan(10 * 60_000);
+    expect(span).toBeLessThan(24 * 60 * 60_000);
+  });
+
+  it('keeps the SDK minimum spans this World relies on', () => {
+    expect(QUEUE_MIN_STEP_REDELIVERY_SPAN_MS).toBe(60 * 60 * 1000);
+    expect(QUEUE_MIN_STEP_KEY_DEDUPE_WINDOW_MS).toBe(24 * 60 * 60 * 1000);
   });
 });

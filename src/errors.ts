@@ -12,6 +12,15 @@ import {
 } from '@workflow/errors';
 import { AttributeValidationError } from '@workflow/world';
 
+/** ioredis errors can contain the entire command, including user data. */
+export class UnknownWriteError extends WorkflowWorldError {
+  constructor(operation: string) {
+    super(`Redis write outcome unknown for ${operation}`, {
+      code: 'REDIS_WRITE_OUTCOME_UNKNOWN',
+    });
+  }
+}
+
 /**
  * Error codes a Lua script may return in an `{ 'err', code, message,
  * extrasJson }` reply. Each maps to one `@workflow/errors` class.
@@ -107,4 +116,33 @@ export function badRequest(message: string, code?: string): WorkflowWorldError {
     status: 400,
     ...(code ? { code } : {}),
   });
+}
+
+/**
+ * A refused batch item's `{ status, error, message }`: the status and code
+ * of the error its single create throws (`scriptError`), for the classes
+ * that carry neither. A step or wait not found (a status-less
+ * `WorkflowWorldError` on the single path) is answered 404.
+ */
+export function batchItemRefusal(error: unknown): {
+  status: number;
+  error: string;
+  message: string;
+} {
+  const e = error as Error & { status?: unknown; code?: unknown };
+  const [status, code] = refusalStatus(e);
+  return {
+    status: typeof e.status === 'number' ? e.status : status,
+    error: typeof e.code === 'string' ? e.code : code,
+    message: e.message,
+  };
+}
+
+function refusalStatus(error: Error): [status: number, code: string] {
+  if (EntityConflictError.is(error)) return [409, 'conflict'];
+  if (TooEarlyError.is(error)) return [425, 'too-early'];
+  if (WorkflowRunNotFoundError.is(error)) return [404, 'run-not-found'];
+  if (HookNotFoundError.is(error)) return [404, 'hook-not-found'];
+  if (WorkflowWorldError.is(error)) return [404, 'not-found'];
+  return [500, 'world-error'];
 }

@@ -20,6 +20,9 @@
  *    runner runs the lane. The app server and Redis are always stopped.
  *
  * Every log goes to `.e2e/logs/<run>/`; the last lines printed say where.
+ * `--evidence <file>` also writes what was tested: the commit, the package
+ * version as packed and as installed, the tarball's sha256, the upstream
+ * commit and the test counts. A lane that runs no test fails.
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -87,6 +90,10 @@ const USAGE = `Usage: pnpm e2e -- --app <app> [options]
   --prepare             only clone, install and build .e2e/upstream, then exit
   --upstream-prebuilt   install .e2e/upstream but do not build it: its package
                         builds come from elsewhere (CI restores an artifact)
+  --evidence <file>     write the tested commit, package version, tarball
+                        sha256, upstream commit and test counts as JSON
+  --expect-commit <sha> fail unless HEAD is this commit and the tree is clean
+  --expect-version <v>  fail unless the packed package is this version
   -h, --help            this text`;
 
 // ---------------------------------------------------------------------------
@@ -115,6 +122,9 @@ function parseCli() {
       keep: { type: 'boolean', default: false },
       prepare: { type: 'boolean', default: false },
       'upstream-prebuilt': { type: 'boolean', default: false },
+      evidence: { type: 'string' },
+      'expect-commit': { type: 'string' },
+      'expect-version': { type: 'string' },
       help: { type: 'boolean', short: 'h', default: false },
     },
   });
@@ -151,6 +161,9 @@ function parseCli() {
     keep: values.keep,
     prepare: values.prepare,
     upstreamPrebuilt: values['upstream-prebuilt'],
+    evidence: values.evidence && path.resolve(values.evidence),
+    expectCommit: values['expect-commit'],
+    expectVersion: values['expect-version'],
   };
 }
 
@@ -476,10 +489,15 @@ async function ensureUpstreamBuilt(env, logFile, { force, prebuilt }) {
 // This World, packed and installed out of tree
 // ---------------------------------------------------------------------------
 
-async function installWorld(env, tmpDir, logFile) {
-  const { name } = JSON.parse(
+async function installWorld(env, tmpDir, logFile, expectVersion) {
+  const { name, version } = JSON.parse(
     fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')
   );
+  if (expectVersion && version !== expectVersion) {
+    throw new Error(
+      `package.json has version ${version}, expected ${expectVersion}`
+    );
+  }
   log(`building and packing ${name} (log: ${logFile})`);
   await mustRun('pnpm', ['build'], { env, logFile, quiet: true });
   const packDir = path.join(tmpDir, 'pack');
@@ -511,8 +529,33 @@ async function installWorld(env, tmpDir, logFile) {
   if (!fs.existsSync(path.join(worldDir, 'package.json'))) {
     throw new Error(`${name} was not installed into ${worldDir}`);
   }
+  const installed = JSON.parse(
+    fs.readFileSync(path.join(worldDir, 'package.json'), 'utf8')
+  );
+  if (installed.version !== version) {
+    throw new Error(
+      `installed ${name} is ${installed.version}, packed ${version}`
+    );
+  }
+  const bytes = fs.readFileSync(path.join(packDir, tarball));
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
   log(`WORKFLOW_TARGET_WORLD=${worldDir}`);
-  return worldDir;
+  log(`tested tarball ${tarball} sha256 ${sha256}`);
+  return {
+    worldDir,
+    packageName: name,
+    packageVersion: version,
+    installedVersion: installed.version,
+    tarball: { name: tarball, bytes: bytes.length, sha256 },
+  };
+}
+
+/** HEAD of this checkout, and whether tracked or new files changed. */
+function checkoutState() {
+  return {
+    commit: capture('git', ['rev-parse', 'HEAD']),
+    dirty: capture('git', ['status', '--porcelain']) !== '',
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -808,6 +851,7 @@ async function waitForApp(server, deploymentUrl, logFile, timeoutMs) {
 function summarise(reportFiles, summaryFile) {
   const lines = [];
   let failedTotal = 0;
+  const counts = { passed: 0, failed: 0, skipped: 0, total: 0 };
   for (const file of reportFiles) {
     let report;
     try {
@@ -815,6 +859,7 @@ function summarise(reportFiles, summaryFile) {
     } catch {
       lines.push(`${path.basename(file)}: no report (the runner crashed?)`);
       failedTotal += 1;
+      counts.failed += 1;
       continue;
     }
     const tests = report.testResults.flatMap((suite) =>
@@ -832,6 +877,10 @@ function summarise(reportFiles, summaryFile) {
       (s) => s.status === 'failed' && s.assertionResults.length === 0
     );
     failedTotal += failed.length + suiteErrors.length;
+    counts.passed += by('passed').length;
+    counts.failed += failed.length + suiteErrors.length;
+    counts.skipped += skipped.length;
+    counts.total += tests.length;
     lines.push(
       `${path.basename(file)}: ${by('passed').length} passed, ${failed.length} failed, ${skipped.length} skipped (${tests.length} total)`
     );
@@ -851,8 +900,12 @@ function summarise(reportFiles, summaryFile) {
       }
     }
   }
+  if (counts.passed === 0) {
+    lines.push('No test passed: an empty lane proves nothing.');
+    failedTotal += 1;
+  }
   fs.writeFileSync(summaryFile, `${lines.join('\n')}\n`);
-  return { failedTotal, text: lines.join('\n') };
+  return { failedTotal, counts, text: lines.join('\n') };
 }
 
 function firstLine(text) {
@@ -901,6 +954,42 @@ async function main() {
   log(`logs: ${logDir}`);
   onCleanup(() => log(`logs: ${logDir}`));
 
+  // Written last, on success and on failure alike; `result` stays `failed`
+  // unless every test report was read and nothing failed.
+  const evidence = {
+    schema: 1,
+    ...checkoutState(),
+    upstreamSha: UPSTREAM_SHA,
+    app: options.app,
+    vm: options.vm,
+    lane: options.lane,
+    node: process.version,
+    platform: `${process.platform}-${process.arch}`,
+    startedAt: new Date().toISOString(),
+    result: 'failed',
+  };
+  if (options.evidence && !options.prepare) {
+    onCleanup(() => {
+      evidence.finishedAt = new Date().toISOString();
+      fs.mkdirSync(path.dirname(options.evidence), { recursive: true });
+      fs.writeFileSync(
+        options.evidence,
+        `${JSON.stringify(evidence, null, 2)}\n`
+      );
+      log(`evidence: ${options.evidence} (${evidence.result})`);
+    });
+  }
+  if (options.expectCommit) {
+    if (evidence.commit !== options.expectCommit) {
+      throw new Error(
+        `HEAD is ${evidence.commit}, expected ${options.expectCommit}`
+      );
+    }
+    if (evidence.dirty) {
+      throw new Error('the checkout has changes; test a clean commit');
+    }
+  }
+
   await ensureUpstreamCheckout(logs.setup);
   const PATH = await ensureNode();
   const baseEnv = {
@@ -925,7 +1014,14 @@ async function main() {
   if (!options.keep) {
     onCleanup(() => removeDir(tmpDir));
   }
-  const worldDir = await installWorld(baseEnv, tmpDir, logs.setup);
+  const world = await installWorld(
+    baseEnv,
+    tmpDir,
+    logs.setup,
+    options.expectVersion
+  );
+  const { worldDir, ...packed } = world;
+  Object.assign(evidence, packed);
   const redis = await startRedis(options, runId, logDir);
 
   const port = deploymentPort(options.app, options.lane);
@@ -1072,7 +1168,9 @@ async function main() {
   }
 
   collectSidecars(logDir);
-  const { failedTotal, text } = summarise(reports, logs.summary);
+  const { failedTotal, counts, text } = summarise(reports, logs.summary);
+  evidence.tests = counts;
+  evidence.result = failedTotal === 0 ? 'passed' : 'failed';
   console.log(`\n[e2e] ${label} summary\n${text}\n`);
   log(`summary: ${logs.summary}`);
   log(`runner log: ${logs.runner}`);

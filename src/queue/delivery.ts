@@ -236,3 +236,96 @@ export function createQueueAuthKey(ctx: WorldContext): QueueAuthKey {
     },
   };
 }
+
+/** The most bytes of a 2xx answer read; a longer one is invalid. */
+export const MAX_ANSWER_BYTES = 1024 * 1024;
+
+/** Thrown when an answer is longer than {@link MAX_ANSWER_BYTES}. */
+export class OversizedAnswerError extends Error {
+  constructor() {
+    super(`Queue handler answer exceeds ${MAX_ANSWER_BYTES} bytes`);
+    this.name = 'OversizedAnswerError';
+  }
+}
+
+/** Reads at most `limit` bytes of a response body as UTF-8. */
+export async function readAnswerText(
+  response: Response,
+  limit = MAX_ANSWER_BYTES
+): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return '';
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      void reader.cancel().catch(() => {});
+      throw new OversizedAnswerError();
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+/** A custom stream may never finish cancelling. Do not hold a worker slot. */
+export function discardBody(response: Response): void {
+  void response.body?.cancel().catch(() => {});
+}
+
+/** Error codes that prove a request never left this process. */
+const PRE_CONNECT_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ERR_WORKFLOW_REDIS_NO_BASE_URL',
+]);
+
+/** The first error code along `error`'s cause chain, if any. */
+export function errorCode(error: unknown): string | undefined {
+  let current = error;
+  for (let depth = 0; current && depth < 5; depth++) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string') return code;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+/** A transport error that proves the request never reached the app. */
+export function neverConnected(error: unknown): boolean {
+  let current = error;
+  for (let depth = 0; current && depth < 5; depth++) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string' && PRE_CONNECT_CODES.has(code)) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+/**
+ * What a log may say about a delivery error: its name and code, never its
+ * message, which can carry a URL with credentials or a response excerpt.
+ */
+export function describeError(error: unknown): { name: string; code?: string } {
+  const name =
+    error instanceof Error
+      ? error.name
+      : typeof error === 'object'
+        ? 'Object'
+        : typeof error;
+  const code = errorCode(error);
+  return code === undefined ? { name } : { name, code };
+}
+
+/** Thrown when no base URL is configured for HTTP delivery. */
+export function noBaseUrlError(): Error {
+  return Object.assign(
+    new Error('Unable to resolve base URL for workflow queue.'),
+    { code: 'ERR_WORKFLOW_REDIS_NO_BASE_URL' }
+  );
+}

@@ -84,7 +84,25 @@ function trims(resolveData: string | undefined): boolean {
   return resolveData === 'none';
 }
 
+/**
+ * The run's payload fields, dropped from a run read whose `expiredAt` is
+ * set (`lua/retention.ts` deletes them in the same step; this is the
+ * reader's own guard).
+ */
+const RUN_PAYLOADS = [
+  'input',
+  'output',
+  'error',
+  'executionContext',
+  'dynamicWorkflowCode',
+] as const;
+
 export function decodeRun(runId: string, fields: Fields): WorkflowRun {
+  const expiredAt = date(fields, 'expiredAt');
+  if (expiredAt) {
+    fields = { ...fields };
+    for (const name of RUN_PAYLOADS) delete fields[name];
+  }
   const run: Record<string, unknown> = {
     runId,
     status: text(fields, 'status'),
@@ -100,6 +118,7 @@ export function decodeRun(runId: string, fields: Fields): WorkflowRun {
     encryptionPublicKey: text(fields, 'encryptionPublicKey'),
     dynamicWorkflowCode: blob(fields, 'dynamicWorkflowCode'),
     startHook: blob(fields, 'startHook'),
+    expiredAt,
     startedAt: date(fields, 'startedAt'),
     completedAt: date(fields, 'completedAt'),
     createdAt: date(fields, 'createdAt'),
@@ -132,6 +151,7 @@ const RUN_FIELDS_WITHOUT_DATA = [
   'attributes',
   'encryptionPublicKey',
   'startHook',
+  'expiredAt',
   'startedAt',
   'completedAt',
   'createdAt',
@@ -162,19 +182,24 @@ export function filterRun(
   return { ...rest, input: undefined, output: undefined };
 }
 
+/**
+ * `expired`: the step's run expired (`lua/retention.ts`), so its payloads
+ * read as absent, whether or not cleanup deleted them yet.
+ */
 export function decodeStep(
   runId: string,
   stepId: string,
-  fields: Fields
+  fields: Fields,
+  expired = false
 ): Step {
   const step: Record<string, unknown> = {
     runId,
     stepId,
     stepName: text(fields, 'stepName'),
     status: text(fields, 'status'),
-    input: blob(fields, 'input'),
-    output: blob(fields, 'output'),
-    error: blob(fields, 'error'),
+    input: expired ? undefined : blob(fields, 'input'),
+    output: expired ? undefined : blob(fields, 'output'),
+    error: expired ? undefined : blob(fields, 'error'),
     attempt: int(fields, 'attempt') ?? 0,
     startedAt: date(fields, 'startedAt'),
     completedAt: date(fields, 'completedAt'),

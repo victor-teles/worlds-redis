@@ -1,8 +1,12 @@
 import { WorkflowWorldError } from '@workflow/errors';
 import type {
   AnyEventRequest,
+  BatchEventItemResult,
+  BatchEventRequest,
+  CreateEventBatchParams,
   CreateEventParams,
   Event,
+  EventBatchResult,
   EventListResponse,
   EventResult,
   EventsResolveData,
@@ -22,9 +26,15 @@ import {
 import { monotonicFactory } from 'ulid';
 import { decodeOptional } from '../codec.js';
 import type { WorldContext } from '../context.js';
-import { badRequest } from '../errors.js';
+import { badRequest, batchItemRefusal } from '../errors.js';
+import { CREATE_EVENT_BATCH_SOURCE } from '../lua/event-batch.js';
 import { CREATE_EVENT_SOURCE } from '../lua/events.js';
-import { evalScriptBuffer, luaScript, unwrapReply } from '../redis.js';
+import {
+  evalScriptBuffer,
+  luaScript,
+  unwrapReply,
+  writeOnce,
+} from '../redis.js';
 import {
   decodeHook,
   decodeRun,
@@ -33,10 +43,14 @@ import {
   echoed,
   fieldsOf,
 } from './entities.js';
-import { createScriptArgs } from './event-request.js';
+import { batchScriptArgs, createScriptArgs } from './event-request.js';
 import { rateEventDataOf } from './rate.js';
 
 const CREATE_EVENT = luaScript('events.create', ...CREATE_EVENT_SOURCE);
+const CREATE_EVENT_BATCH = luaScript(
+  'events.createBatch',
+  ...CREATE_EVENT_BATCH_SOURCE
+);
 
 /** Events per `HMGET` when reading a range of slots. */
 const READ_CHUNK = 1000;
@@ -59,15 +73,23 @@ interface StoredEventMeta {
  * The single read path for events: `create` returns its event through it
  * and every read lists through it, so the two agree by construction
  * (rule 5).
+ *
+ * `expired`: the run's payloads expired (`lua/retention.ts`). The stored
+ * eventData is ignored, deleted or not yet: the event keeps its meta and
+ * the fields the World decided (`x`), as a purged event reads in the
+ * Postgres World. An event whose eventData held nothing else has none.
  */
 export function decodeStoredEvent(
   runId: string,
   slot: number,
   meta: string | Buffer,
-  data: Uint8Array | null | undefined
+  data: Uint8Array | null | undefined,
+  expired = false
 ): Event {
   const m = JSON.parse(meta.toString()) as StoredEventMeta;
-  const stored = decodeOptional<Record<string, unknown>>(data);
+  const stored = expired
+    ? undefined
+    : decodeOptional<Record<string, unknown>>(data);
   // A rate event's dates are stored as ms and read back as Date; its
   // `meta.rate` is never exposed.
   const eventData = rateEventDataOf(
@@ -108,6 +130,7 @@ function cursorSlot(cursor: string | null | undefined): number | undefined {
 }
 
 interface LogPage {
+  expiredAt: Buffer | null;
   data: Event[];
   cursor: string | null;
   hasMore: boolean;
@@ -118,9 +141,12 @@ export type RedisEventsStorage = Storage['events'];
 export function createEventsStorage(ctx: WorldContext): RedisEventsStorage {
   const { keys, redis } = ctx;
 
-  /** The events in `slots`, in the given order; every slot must exist. */
-  async function readSlots(runId: string, slots: number[]): Promise<Event[]> {
-    if (slots.length === 0) return [];
+  /**
+   * The events in `slots`, in the given order; every slot must exist. The
+   * run's expiry is read after every payload: expiry is never undone, so a
+   * payload read before an unset answer was readable when it was read.
+   */
+  async function readSlots(runId: string, slots: number[]) {
     const pipeline = redis.pipeline();
     const chunks: number[][] = [];
     for (let i = 0; i < slots.length; i += READ_CHUNK) {
@@ -130,7 +156,12 @@ export function createEventsStorage(ctx: WorldContext): RedisEventsStorage {
       pipeline.hmgetBuffer(keys.events(runId), ...fields);
       pipeline.hmgetBuffer(keys.eventData(runId), ...fields);
     }
+    pipeline.hgetBuffer(keys.run(runId), 'expiredAt');
     const replies = (await pipeline.exec()) ?? [];
+    const [expiredError, expiredReply] = replies[2 * chunks.length] ?? [];
+    if (expiredError) throw expiredError;
+    const expiredAt = expiredReply as Buffer | null;
+    const expired = expiredAt !== null;
     const events: Event[] = [];
     chunks.forEach((chunk, c) => {
       const [metaError, metas] = replies[2 * c] ?? [];
@@ -145,11 +176,17 @@ export function createEventsStorage(ctx: WorldContext): RedisEventsStorage {
           );
         }
         events.push(
-          decodeStoredEvent(runId, slot, meta, (datas as (Buffer | null)[])[i])
+          decodeStoredEvent(
+            runId,
+            slot,
+            meta,
+            (datas as (Buffer | null)[])[i],
+            expired
+          )
         );
       });
     });
-    return events;
+    return { events, expiredAt };
   }
 
   /**
@@ -183,10 +220,9 @@ export function createEventsStorage(ctx: WorldContext): RedisEventsStorage {
       for (let slot = from; slot <= to; slot++) slots.push(slot);
       hasMore = to < seq;
     }
-    const data = (await readSlots(runId, slots)).map((event) =>
-      stripEventDataRefs(event, resolveData)
-    );
-    return { data, cursor: data.at(-1)?.eventId ?? null, hasMore };
+    const { events, expiredAt } = await readSlots(runId, slots);
+    const data = events.map((event) => stripEventDataRefs(event, resolveData));
+    return { data, expiredAt, cursor: data.at(-1)?.eventId ?? null, hasMore };
   }
 
   /**
@@ -199,45 +235,47 @@ export function createEventsStorage(ctx: WorldContext): RedisEventsStorage {
     params: CreateEventParams | undefined,
     committedSlot: number,
     started: boolean
-  ): Promise<
-    { events: Event[]; cursor: string | null; hasMore: boolean } | undefined
-  > {
+  ): Promise<LogPage | undefined> {
     const resolveData = params?.resolveData ?? 'all';
     if (typeof params?.sinceCursor === 'string') {
-      const delta = await page(
+      return page(
         runId,
         { cursor: params.sinceCursor, limit: SINCE_CURSOR_PAGE },
         resolveData
       );
-      return {
-        events: delta.data,
-        cursor: delta.cursor,
-        hasMore: delta.hasMore,
-      };
     }
     if (data.eventType === 'run_started' && started && !params?.skipPreload) {
-      const preload = await page(
-        runId,
-        { limit: getMaxEventsPerRun() },
-        resolveData
-      );
-      return {
-        events: preload.data,
-        cursor: preload.cursor,
-        hasMore: preload.hasMore,
-      };
+      return page(runId, { limit: getMaxEventsPerRun() }, resolveData);
     }
-    const asked = params?.eventCount;
+    return skippedReport(runId, params?.eventCount, committedSlot, resolveData);
+  }
+
+  /**
+   * The skipped-slot report of a write decided from position `asked` whose
+   * first position is `committedSlot`: the events in the slots between.
+   */
+  async function skippedReport(
+    runId: string,
+    asked: number | undefined,
+    committedSlot: number,
+    resolveData: EventsResolveData
+  ): Promise<LogPage | undefined> {
     if (asked === undefined || asked < 0 || committedSlot <= asked + 1) {
       return undefined;
     }
     const skippedCount = committedSlot - asked - 1;
     const shown = Math.min(skippedCount, getMaxEventsPerRun());
     const slots = Array.from({ length: shown }, (_, i) => asked + 1 + i);
-    const events = (await readSlots(runId, slots)).map((event) =>
+    const { events, expiredAt } = await readSlots(runId, slots);
+    const skipped = events.map((event) =>
       stripEventDataRefs(event, resolveData)
     );
-    return { events, cursor: null, hasMore: shown < skippedCount };
+    return {
+      data: skipped,
+      expiredAt,
+      cursor: null,
+      hasMore: shown < skippedCount,
+    };
   }
 
   async function create(
@@ -258,14 +296,18 @@ export function createEventsStorage(ctx: WorldContext): RedisEventsStorage {
       data,
       params,
       nowMs: ctx.now(),
+      strictDeployments: ctx.config.deploymentRouting === 'strict',
     });
     const reply = unwrapReply(
       CREATE_EVENT,
-      await evalScriptBuffer(
-        redis,
-        CREATE_EVENT,
-        [],
-        [keys.prefix, JSON.stringify(args.request), ...args.blobs]
+      await writeOnce(
+        CREATE_EVENT.name,
+        evalScriptBuffer(
+          redis,
+          CREATE_EVENT,
+          [],
+          [keys.prefix, JSON.stringify(args.request), ...args.blobs]
+        )
       )
     );
     const { echo } = args;
@@ -292,23 +334,52 @@ export function createEventsStorage(ctx: WorldContext): RedisEventsStorage {
     ];
     const resolveData = params?.resolveData ?? 'all';
     const correlationId = (data as { correlationId?: string }).correlationId;
-    // The event through the single read path, from the bytes stored: the
-    // script replies the data's blob index when they are bytes Node sent.
-    const event =
-      slot > 0
-        ? decodeStoredEvent(runId, slot, meta, echoed(stored, echo) as Buffer)
-        : undefined;
+    // A concurrent finish can expire the run after the write and before
+    // the preload or delta. Its final expiry read fences the whole reply.
     const runFields = fieldsOf(runFlat, echo);
     const stepFields = fieldsOf(stepFlat, echo);
     const hookFields = fieldsOf(hookFlat, echo);
     const waitFields = fieldsOf(waitFlat, echo);
+    const report = await logReport(
+      runId,
+      data,
+      params,
+      slot,
+      runFields?.status?.toString() === 'running'
+    );
+    if (report?.expiredAt) {
+      if (runFields) runFields.expiredAt = report.expiredAt;
+      if (hookFields) delete hookFields.metadata;
+    }
+    // The event through the single read path, from the bytes stored: the
+    // script replies the data's blob index when they are bytes Node sent.
+    const event =
+      slot > 0
+        ? decodeStoredEvent(
+            runId,
+            slot,
+            meta,
+            echoed(stored, echo) as Buffer,
+            !!report?.expiredAt
+          )
+        : undefined;
     const run = runFields && decodeRun(runId, runFields);
     const result: Record<string, unknown> = {
+      ...(report && {
+        events: report.data,
+        cursor: report.cursor,
+        hasMore: report.hasMore,
+      }),
       ...(event && { event: stripEventDataRefs(event, resolveData) }),
       ...(run && { run, maxEvents: getMaxEventsForRun(run) }),
       ...(stepFields &&
         correlationId && {
-          step: decodeStep(runId, correlationId, stepFields),
+          step: decodeStep(
+            runId,
+            correlationId,
+            stepFields,
+            !!report?.expiredAt
+          ),
         }),
       ...(hookFields &&
         correlationId && {
@@ -321,14 +392,89 @@ export function createEventsStorage(ctx: WorldContext): RedisEventsStorage {
       ...(stepCreated === 1 && { stepCreated: true }),
       ...(params?.inBand === true && { allocated }),
     };
-    const report = await logReport(
+    return result as EventResult;
+  }
+
+  /**
+   * `events.createBatch`: the items as their single creates, under one
+   * fence check, in one script (`lua/event-batch.ts`). Each item is
+   * answered as its single create would be; a refused item wrote nothing,
+   * and an item behind a refused item of the same entity is refused too.
+   * Like `create`, it never resends: a lost reply is `UnknownWriteError`.
+   */
+  async function createBatch(
+    runId: string,
+    events: BatchEventRequest[],
+    params?: CreateEventBatchParams
+  ): Promise<EventBatchResult> {
+    const args = batchScriptArgs({
       runId,
-      data,
+      events,
       params,
-      slot,
-      run !== undefined && run.status === 'running'
+      nowMs: ctx.now(),
+      strictDeployments: ctx.config.deploymentRouting === 'strict',
+    });
+    const [seqBefore, items] = unwrapReply(
+      CREATE_EVENT_BATCH,
+      await writeOnce(
+        CREATE_EVENT_BATCH.name,
+        evalScriptBuffer(
+          redis,
+          CREATE_EVENT_BATCH,
+          [],
+          [keys.prefix, JSON.stringify(args.request), ...args.blobs]
+        )
+      )
+    ) as [number, unknown[]];
+    const resolveData = params?.resolveData ?? 'all';
+    // The block starts right after the slots taken before the script ran.
+    const report = await skippedReport(
+      runId,
+      params?.eventCount,
+      seqBefore + 1,
+      resolveData
     );
-    return { ...result, ...report } as EventResult;
+    const expired = !!report?.expiredAt;
+    let allocated = 0;
+    const results = items.map((raw, i): BatchEventItemResult => {
+      let reply: unknown[];
+      try {
+        reply = unwrapReply(CREATE_EVENT_BATCH, raw);
+      } catch (error) {
+        return batchItemRefusal(error) as BatchEventItemResult;
+      }
+      const echo = args.echo[i] as Uint8Array[];
+      const [slot, meta, stored, itemAllocated, , stepFlat, , waitFlat] =
+        reply as [number, Buffer, Buffer | number, number, ...unknown[]];
+      allocated += itemAllocated;
+      const { correlationId } = (events[i] as BatchEventRequest).event as {
+        correlationId: string;
+      };
+      const event = decodeStoredEvent(
+        runId,
+        slot,
+        meta,
+        echoed(stored, echo) as Buffer,
+        expired
+      );
+      const stepFields = fieldsOf(stepFlat, echo);
+      const waitFields = fieldsOf(waitFlat, echo);
+      return {
+        status: 200,
+        event: stripEventDataRefs(event, resolveData),
+        ...(stepFields && {
+          step: decodeStep(runId, correlationId, stepFields, expired),
+        }),
+        ...(waitFields && {
+          wait: decodeWait(runId, correlationId, waitFields),
+        }),
+      };
+    });
+    return {
+      results,
+      ...(report && { events: report.data, hasMore: report.hasMore }),
+      ...(params?.inBand === true && { allocated }),
+    };
   }
 
   async function list(params: ListEventsParams): Promise<EventListResponse> {
@@ -355,7 +501,9 @@ export function createEventsStorage(ctx: WorldContext): RedisEventsStorage {
       params.resolveData ?? 'all'
     );
     return {
-      ...result,
+      data: result.data,
+      cursor: result.cursor,
+      hasMore: result.hasMore,
       snapshot: { seq, seqInBand },
       ...(seqRaw && {
         maxEvents: getMaxEventsForRun({
@@ -387,7 +535,7 @@ export function createEventsStorage(ctx: WorldContext): RedisEventsStorage {
         ? ordered
         : ordered.filter((slot) => (desc ? slot < after : slot > after));
     const slots = remaining.slice(0, limit);
-    const data = (await readSlots(params.runId, slots)).map((event) =>
+    const data = (await readSlots(params.runId, slots)).events.map((event) =>
       stripEventDataRefs(event, params.resolveData ?? 'all')
     );
     return {
@@ -399,15 +547,18 @@ export function createEventsStorage(ctx: WorldContext): RedisEventsStorage {
 
   return {
     create: create as RedisEventsStorage['create'],
+    createBatch,
     async get(runId, eventId, params) {
       const slot = eventIdToSlot(eventId);
-      const [meta, data] =
+      // The run's expiry after the payload, as in readSlots().
+      const [meta, data, expired] =
         slot === null
-          ? [null, null]
+          ? [null, null, 0]
           : await redis
               .pipeline()
               .hgetBuffer(keys.events(runId), String(slot))
               .hgetBuffer(keys.eventData(runId), String(slot))
+              .hexists(keys.run(runId), 'expiredAt')
               .exec()
               .then((replies) =>
                 (replies ?? []).map(([error, value]) => {
@@ -419,7 +570,7 @@ export function createEventsStorage(ctx: WorldContext): RedisEventsStorage {
         throw new WorkflowWorldError(`Event not found: ${eventId}`);
       }
       return stripEventDataRefs(
-        decodeStoredEvent(runId, slot, meta, data),
+        decodeStoredEvent(runId, slot, meta, data, Number(expired) === 1),
         params?.resolveData ?? 'all'
       );
     },

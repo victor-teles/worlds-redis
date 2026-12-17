@@ -453,6 +453,13 @@ describe('streamer', () => {
         'b1',
         'a3',
       ]);
+      // The global name stays writable by both runs, and is marked shared
+      // for good: no checked reader treats it as either run's own.
+      expect(await streamer.streamOwnership(name)).toEqual({
+        state: 'shared',
+        owner: runA,
+        pinned: false,
+      });
     });
   });
 

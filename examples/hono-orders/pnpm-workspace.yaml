@@ -1,0 +1,5 @@
+# Its own workspace root, so it installs apart from the package above it.
+allowBuilds:
+  "@swc/core": false
+  cbor-extract: false
+  esbuild: true

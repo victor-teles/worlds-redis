@@ -104,11 +104,14 @@ const SET_ATTRIBUTES_BODY = `
 K.init(ARGV[1])
 local req = cjson.decode(ARGV[2])
 local key = K.run(req.runId)
-local stored = redis.call('HGET', key, 'attributes')
+local r = redis.call('HMGET', key, 'attributes', 'retention')
+local stored = r[1]
 if not stored then
   return S.err('run-not-found', 'Workflow run "' .. req.runId .. '" not found', { runId = req.runId })
 end
 local merged, refusal = S.merge_attributes(stored, req.changes, req.attrMax)
+if refusal then return refusal end
+refusal = S.retention_refusal(r[2] or nil, req.changes, merged)
 if refusal then return refusal end
 redis.call('HSET', key, 'attributes', merged, 'updatedAt', S.num(req.nowMs))
 return { 'ok', merged }

@@ -14,7 +14,6 @@ import { decodeHook, fieldsOf, filterHook } from './entities.js';
 const HOOK_READS = luaScript('hooks.read', ...HOOK_READS_SOURCE);
 
 const HOOKS_LIST_LIMIT = 100;
-
 /**
  * Hook reads run in Lua, so whether a hook is readable is decided by the
  * same function that decides whether its token is live (`lua/storage.ts`).
@@ -57,33 +56,44 @@ export function createHooksStorage(ctx: WorldContext): Storage['hooks'] {
     );
   }
 
+  /**
+   * Pages in hook id order. Unreadable hooks (released, or retained past
+   * their retention) may still be indexed until maintenance deletes them;
+   * each Redis call has a fixed scan budget. The SDK dashboard cannot
+   * navigate an empty page. Yield between slices until a readable lookahead
+   * proves that the next page exists, or the index is exhausted.
+   */
   async function list(
     params: ListHooksParams
   ): Promise<PaginatedResponse<Hook>> {
     const limit = Math.max(1, params.pagination?.limit ?? HOOKS_LIST_LIMIT);
-    const reply = await read({
-      op: 'list',
-      runId: params.runId || undefined,
-      cursor: params.pagination?.cursor || undefined,
-      limit,
-      desc: params.pagination?.sortOrder === 'desc',
-    });
     const data: Hook[] = [];
-    for (let i = 1; i < reply.length; i += 3) {
-      const fields = fieldsOf(reply[i + 2]);
-      if (!fields) continue;
-      data.push(
-        filterHook(
-          decodeHook(String(reply[i]), String(reply[i + 1]), fields),
-          params.resolveData
-        )
-      );
+    let cursor = params.pagination?.cursor || undefined;
+    for (;;) {
+      const reply = await read({
+        op: 'list',
+        runId: params.runId || undefined,
+        cursor,
+        limit: limit + 1 - data.length,
+        desc: params.pagination?.sortOrder === 'desc',
+      });
+      for (let i = 3; i < reply.length; i += 3) {
+        const fields = fieldsOf(reply[i + 2]);
+        if (!fields) continue;
+        if (data.length === limit) {
+          return { data, cursor: data.at(-1)!.hookId, hasMore: true };
+        }
+        data.push(
+          filterHook(
+            decodeHook(String(reply[i]), String(reply[i + 1]), fields),
+            params.resolveData
+          )
+        );
+      }
+      if (Number(reply[0]) !== 1) break;
+      cursor = String(reply[1]);
     }
-    return {
-      data,
-      cursor: data.at(-1)?.hookId ?? null,
-      hasMore: Number(reply[0]) === 1,
-    };
+    return { data, cursor: data.at(-1)?.hookId ?? null, hasMore: false };
   }
 
   return { get, getByToken, list };
