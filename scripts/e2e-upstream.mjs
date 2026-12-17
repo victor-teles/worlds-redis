@@ -93,7 +93,9 @@ const USAGE = `Usage: pnpm e2e -- --app <app> [options]
   --evidence <file>     write the tested commit, package version, tarball
                         sha256, upstream commit and test counts as JSON
   --expect-commit <sha> fail unless HEAD is this commit and the tree is clean
-  --expect-version <v>  fail unless the packed package is this version
+  --package-version <v>
+                        pack the package as version v (the release tag's);
+                        package.json is restored after packing
   -h, --help            this text`;
 
 // ---------------------------------------------------------------------------
@@ -124,7 +126,7 @@ function parseCli() {
       'upstream-prebuilt': { type: 'boolean', default: false },
       evidence: { type: 'string' },
       'expect-commit': { type: 'string' },
-      'expect-version': { type: 'string' },
+      'package-version': { type: 'string' },
       help: { type: 'boolean', short: 'h', default: false },
     },
   });
@@ -163,7 +165,7 @@ function parseCli() {
     upstreamPrebuilt: values['upstream-prebuilt'],
     evidence: values.evidence && path.resolve(values.evidence),
     expectCommit: values['expect-commit'],
-    expectVersion: values['expect-version'],
+    packageVersion: values['package-version'],
   };
 }
 
@@ -489,24 +491,33 @@ async function ensureUpstreamBuilt(env, logFile, { force, prebuilt }) {
 // This World, packed and installed out of tree
 // ---------------------------------------------------------------------------
 
-async function installWorld(env, tmpDir, logFile, expectVersion) {
-  const { name, version } = JSON.parse(
-    fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')
-  );
-  if (expectVersion && version !== expectVersion) {
-    throw new Error(
-      `package.json has version ${version}, expected ${expectVersion}`
-    );
-  }
-  log(`building and packing ${name} (log: ${logFile})`);
+async function installWorld(env, tmpDir, logFile, setVersion) {
+  const manifestPath = path.join(ROOT, 'package.json');
+  const manifestText = fs.readFileSync(manifestPath, 'utf8');
+  const manifest = JSON.parse(manifestText);
+  const { name } = manifest;
+  const version = setVersion ?? manifest.version;
+  log(`building and packing ${name}@${version} (log: ${logFile})`);
   await mustRun('pnpm', ['build'], { env, logFile, quiet: true });
   const packDir = path.join(tmpDir, 'pack');
   fs.mkdirSync(packDir, { recursive: true });
-  await mustRun('pnpm', ['pack', '--pack-destination', packDir], {
-    env,
-    logFile,
-    quiet: true,
-  });
+  // The release stamps the tag's version at publish time, so pack the same
+  // way; the committed package.json comes back as it was.
+  if (version !== manifest.version) {
+    fs.writeFileSync(
+      manifestPath,
+      `${JSON.stringify({ ...manifest, version }, null, 2)}\n`
+    );
+  }
+  try {
+    await mustRun('pnpm', ['pack', '--pack-destination', packDir], {
+      env,
+      logFile,
+      quiet: true,
+    });
+  } finally {
+    fs.writeFileSync(manifestPath, manifestText);
+  }
   const tarball = fs.readdirSync(packDir).find((f) => f.endsWith('.tgz'));
   if (!tarball) throw new Error(`pnpm pack wrote no tarball into ${packDir}`);
   const prefix = path.join(tmpDir, 'world');
@@ -1018,7 +1029,7 @@ async function main() {
     baseEnv,
     tmpDir,
     logs.setup,
-    options.expectVersion
+    options.packageVersion
   );
   const { worldDir, ...packed } = world;
   Object.assign(evidence, packed);
