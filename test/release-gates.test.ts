@@ -217,7 +217,9 @@ describe('release workflow graph', () => {
       'smoke',
       'gate',
       'publish',
+      'bump',
     ]);
+    expect(releaseJobs.bump).toContain('needs: [publish]');
     expect(releaseJobs.check).toContain('uses: ./.github/workflows/ci.yml');
     expect(releaseJobs.publish).toContain('needs: [check, smoke, gate]');
     expect(releaseJobs.publish).not.toMatch(/\n {4}if:/);
@@ -232,14 +234,17 @@ describe('release workflow graph', () => {
     expect(releaseJobs.publish).toContain('npm pkg set version="$version"');
   });
 
-  it('gives write permissions and secrets to the publish job only', () => {
+  it('gives secrets to the publish job only, and contents: write to the bump job only', () => {
     expect(release.slice(0, release.indexOf('\njobs:\n'))).toMatch(
       /\npermissions:\n {2}contents: read\n/
     );
     for (const [name, text] of Object.entries(releaseJobs)) {
-      if (name === 'publish') continue;
+      if (name === 'publish' || name === 'bump') continue;
       expect(text, name).not.toMatch(/permissions:|secrets\.|: write/);
     }
+    expect(releaseJobs.publish).not.toContain('contents: write');
+    expect(releaseJobs.bump).toContain('contents: write');
+    expect(releaseJobs.bump).not.toMatch(/secrets\.|id-token|pnpm /);
     for (const name of ['smoke', 'gate']) {
       expect(releaseJobs[name]).toContain('persist-credentials: false');
     }
