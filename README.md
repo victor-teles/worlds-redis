@@ -1739,8 +1739,8 @@ the commit and whether the tree was clean, the package name and version as
 packed and as installed from the tarball, the tarball's sha256, the
 upstream commit, the app, VM and lane, Node.js, and the passed, failed and
 skipped counts. `--expect-commit <sha>` fails unless `HEAD` is that commit
-with a clean tree, and `--expect-version <v>` fails unless the packed
-package has that version. The evidence file is written on failure too, with
+with a clean tree, and `--package-version <v>` packs the package as that
+version (package.json is restored right after packing). The evidence file is written on failure too, with
 `result: "failed"`.
 
 | Lane             | App server                      | Runner                          |
@@ -1766,15 +1766,22 @@ no test needs it at the pinned commit.
 
 ## Releases
 
-`.github/workflows/release.yml` runs on a version tag (`v1.2.3`). Every job
-checks out the tagged commit:
+`.github/workflows/release.yml` runs on a version tag (`v1.2.3`). The version
+comes from the tag: CI stamps it into `package.json` when packing and
+publishing, so release by pushing a tag, with no version bump commit:
+
+```bash
+git tag v1.2.3 && git push origin v1.2.3
+```
+
+Every job checks out the tagged commit:
 
 | Job       | Needs                    | Permissions                   | What it does                                                                                                                                                                                                                                                                |
 | --------- | ------------------------ | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `check`   | —                        | `contents: read`              | The CI workflow: both Redis lines with the fault suite, and the soak smoke on both                                                                                                                                                                                          |
-| `smoke`   | —                        | `contents: read`, no token    | `pnpm e2e -- --app nextjs-turbopack --vm node --lane prod` with `--expect-commit`, `--expect-version` and `--evidence`. Clones and builds the pinned upstream from scratch, with no cache                                                                                   |
+| `smoke`   | —                        | `contents: read`, no token    | `pnpm e2e -- --app nextjs-turbopack --vm node --lane prod` with `--expect-commit`, `--package-version` and `--evidence`. Clones and builds the pinned upstream from scratch, with no cache                                                                                  |
 | `gate`    | `check`, `smoke`         | `contents: read`, no token    | Runs even after a failure. Publishes only when `check` and `smoke` both succeeded and the evidence names the tagged commit, a clean tree, the tag's version (packed and installed), a tarball digest and a nonempty run with no failure (`scripts/release-gate.mjs decide`) |
-| `publish` | `check`, `smoke`, `gate` | `contents: write`, `id-token` | Checks the tag against `package.json`, rebuilds from a fresh checkout and publishes with npm provenance                                                                                                                                                                     |
+| `publish` | `check`, `smoke`, `gate` | `contents: write`, `id-token` | Stamps the tag's version into `package.json`, rebuilds from a fresh checkout and publishes with npm provenance                                                                                                                                                              |
 
 A failed, cancelled, skipped or missing gate blocks publishing. No
 validation job holds a write permission or a secret, and the jobs that run

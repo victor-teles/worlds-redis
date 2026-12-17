@@ -2,12 +2,13 @@ name: Release
 
 # Publishes the package to npm when a version tag is pushed:
 #
-#   pnpm version patch   # or minor / major / prerelease --preid beta
-#   git push --follow-tags
+#   git tag v1.2.3       # or v1.2.3-beta.0
+#   git push origin v1.2.3
 #
-# The tag must match the version in package.json (v1.2.3 <-> 1.2.3). A
-# prerelease version (1.2.3-beta.0) goes to the `next` dist-tag; any other
-# goes to `latest`.
+# The version comes from the tag (v1.2.3 -> 1.2.3): CI stamps it into
+# package.json before packing and publishing, so package.json's committed
+# version is never bumped by hand. A prerelease version (1.2.3-beta.0) goes
+# to the `next` dist-tag; any other goes to `latest`.
 #
 # Auth: npm trusted publishing (OIDC), with no long-lived token. Set it up on
 # npmjs.com under the package's Settings -> Trusted publishing, with this
@@ -71,22 +72,22 @@ jobs:
           # writes the dependency cache.
           cache: false
 
-      - name: Check the tag against package.json
+      - name: Version from the tag
         id: version
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          version="$(node -p 'require("./package.json").version')"
-          if [ "$TAG" != "v$version" ]; then
-            echo "::error::Tag $TAG does not match package.json version $version"
+          if ! [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "::error::Tag $TAG is not a version tag (v1.2.3 or v1.2.3-beta.0)"
             exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
 
       - name: Run the suite against the packed package
-        # Fails unless HEAD is the tagged commit with a clean tree, the
-        # packed and installed package has the tag's version, and the lane
-        # ran tests with none failing. The evidence is written either way.
+        # Fails unless HEAD is the tagged commit with a clean tree and the
+        # lane ran tests with none failing. The package is packed with the
+        # tag's version, as publish stamps it. The evidence is written
+        # either way.
         env:
           NODE_OPTIONS: --max-old-space-size=4096
           VERSION: ${{ steps.version.outputs.version }}
@@ -94,7 +95,7 @@ jobs:
           pnpm e2e --
           --app nextjs-turbopack --vm node --lane prod
           --expect-commit "$GITHUB_SHA"
-          --expect-version "$VERSION"
+          --package-version "$VERSION"
           --evidence "$RUNNER_TEMP/smoke/evidence.json"
 
       - name: Upload the evidence
@@ -175,16 +176,17 @@ jobs:
           # written reaches the published build.
           cache: false
 
-      - name: Check the tag against package.json
+      - name: Stamp the tag's version into package.json
         id: version
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          version="$(node -p 'require("./package.json").version')"
-          if [ "$TAG" != "v$version" ]; then
-            echo "::error::Tag $TAG does not match package.json version $version"
+          if ! [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "::error::Tag $TAG is not a version tag (v1.2.3 or v1.2.3-beta.0)"
             exit 1
           fi
+          version="${BASH_REMATCH[1]}"
+          npm pkg set version="$version"
           case "$version" in
             *-*) echo "dist-tag=next" >> "$GITHUB_OUTPUT"; echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
             *) echo "dist-tag=latest" >> "$GITHUB_OUTPUT"; echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
@@ -207,7 +209,8 @@ jobs:
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           DIST_TAG: ${{ steps.version.outputs.dist-tag }}
-        # The checkout is a detached tag, so skip pnpm's branch checks.
+        # The checkout is a detached tag with a stamped package.json, so
+        # skip pnpm's branch and clean-tree checks.
         run: pnpm publish --no-git-checks --tag "$DIST_TAG"
 
       - name: Create the GitHub release

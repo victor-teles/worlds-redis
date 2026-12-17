@@ -227,6 +227,9 @@ describe('release workflow graph', () => {
     expect(releaseJobs.gate).toContain('--require check,smoke');
     expect(releaseJobs.smoke).toContain('--expect-commit "$GITHUB_SHA"');
     expect(releaseJobs.smoke).toContain('--evidence');
+    // The version comes from the tag, never a hand-bumped package.json.
+    expect(releaseJobs.smoke).toContain('--package-version "$VERSION"');
+    expect(releaseJobs.publish).toContain('npm pkg set version="$version"');
   });
 
   it('gives write permissions and secrets to the publish job only', () => {

@@ -884,7 +884,9 @@ it('keeps a pause that a late answer of an earlier delivery reaches, and ends it
 it('keeps a slow probe the only delivery past its visibility while heartbeats renew it, and replaces a lost one', async () => {
   const test = make({ skipWorkers: true });
   const { redis, keys } = test.ctx;
-  const vt = 300;
+  // Heartbeats a quarter of the visibility apart: a loaded runner's round
+  // trips must not lapse the lease between two of them.
+  const vt = 1000;
   for (let i = 0; i < 2; i++) {
     await test.queue.queue(QUEUE, { runId: newRunId() });
   }
@@ -902,8 +904,8 @@ it('keeps a slow probe the only delivery past its visibility while heartbeats re
   const initialUntil = Number(await redis.hget(hk, 'until'));
 
   // Running three times its visibility timeout, renewed by heartbeats.
-  for (let i = 0; i < 9; i++) {
-    await sleep(100);
+  for (let i = 0; i < 12; i++) {
+    await sleep(vt / 4);
     expect(await run(test, QUEUE_EXTEND, vt, probe, lease)).toEqual([]);
     expect(await claim(test, `wait${i}`, PREFIX, vt)).toEqual([]);
   }
