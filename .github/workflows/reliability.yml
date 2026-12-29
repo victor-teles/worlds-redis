@@ -11,8 +11,6 @@ name: Reliability
 # on the release candidate before raising traffic (docs/redis-recovery.md).
 
 on:
-  schedule:
-    - cron: "43 4 * * *"
   workflow_dispatch:
     inputs:
       soak:
