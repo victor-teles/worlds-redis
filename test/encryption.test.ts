@@ -694,6 +694,10 @@ function childEnv(prefix: string, extra: Env): Env {
     WORKFLOW_REDIS_URL: inject('redisUrl'),
     WORKFLOW_REDIS_KEY_PREFIX: prefix,
     WORKFLOW_REDIS_POLL_INTERVAL_MS: '50',
+    // The servers here are killed, not closed. Whatever a killed one held
+    // is delivered again when its lease lapses: within seconds, not after
+    // the default 30.
+    WORKFLOW_REDIS_VISIBILITY_TIMEOUT_MS: '5000',
     ...extra,
   };
 }
@@ -989,24 +993,28 @@ describe('real SDK round trip', () => {
       await A.stop();
       const A2 = serve(prefix, ring);
       await A2.ready;
-      for (const run of ['P', 'R1', 'R2', 'Z']) {
-        const resumed = await client(prefix, ring, 'resume', {
-          token: token(run),
-          payload: { data: sentinel(run, 'hook'), done: true },
-        });
-        expect(resumed.ok).toBe(true);
-      }
+      await Promise.all(
+        ['P', 'R1', 'R2', 'Z'].map(async (run) => {
+          const resumed = await client(prefix, ring, 'resume', {
+            token: token(run),
+            payload: { data: sentinel(run, 'hook'), done: true },
+          });
+          expect(resumed.ok, run).toBe(true);
+        })
+      );
       const runs = { P, R1, R2 };
-      for (const [run, { runId }] of Object.entries(runs)) {
-        await finished(runId);
-        const result = await client(prefix, ring, 'result', { runId });
-        expect(result.value).toEqual({
-          collected: [{ data: sentinel(run, 'hook'), done: true }],
-        });
-        const read = await client(prefix, ring, 'read', { runId });
-        expect(read.text).toContain('hookCreated');
-        expect(read.text).toContain(sentinel(run, 'hook'));
-      }
+      await Promise.all(
+        Object.entries(runs).map(async ([run, { runId }]) => {
+          await finished(runId);
+          const result = await client(prefix, ring, 'result', { runId });
+          expect(result.value, run).toEqual({
+            collected: [{ data: sentinel(run, 'hook'), done: true }],
+          });
+          const read = await client(prefix, ring, 'read', { runId });
+          expect(read.text, run).toContain('hookCreated');
+          expect(read.text, run).toContain(sentinel(run, 'hook'));
+        })
+      );
       await finished(Z.runId);
       const expired = await client(prefix, ring, 'result', Z);
       expect(expired.error.name).toBe('RunExpiredError');
